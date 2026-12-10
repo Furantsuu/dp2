@@ -4,7 +4,6 @@
 #include <xc.h>
 #include <stdbool.h>
 #include <stdint.h>
-#include <stdlib.h>
 
 // Stepper driver outputs
 #define DRV_STEP_PIN    (1 << 20)  // PA20 (DRV.STEP)

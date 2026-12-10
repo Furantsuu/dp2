@@ -148,8 +148,8 @@ void platform_usart_cdc_init(void)
 	 *       as they will only clear when the buffer is empty and filled,
 	 *       respectively.
 	 */
-	SERCOM_CDC_REGS->SERCOM_CTRLA |= 0x01100000;	// parity
-	SERCOM_CDC_REGS->SERCOM_CTRLB  = 0x00000040;	// 2 stop bits
+	SERCOM_CDC_REGS->SERCOM_CTRLA |= 0x01100000;
+	SERCOM_CDC_REGS->SERCOM_CTRLB  = 0x00002040;	// bit 13 parity, bit 6 stop bits
 	SERCOM_CDC_REGS->SERCOM_CTRLC  = 0x08000000;
 	/*
 	 * In asynchronous USART mode (USART_EXT or USART_INT, CMODE=0), the baud rate

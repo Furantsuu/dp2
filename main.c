@@ -1,5 +1,122 @@
 #include "dp1.h"
 
+#include "platform/init.h"
+#include "platform/usart.h"
+#include <stdio.h>
+
+static const char banner_top[] =
+"\033[2J\033[1;1H"
+"+----------------------------------------------------------------+\r\n"
+"| EEE 158: Electrical and Electronics Engineering Laboratory V   |\r\n"
+"|          Academic Year 2026-2027, Semester 1                   |\r\n"
+"|                                                                |\r\n"
+"| Machine Problem 2                                              |\r\n"
+"|                                                                |\r\n"
+"| Author:  Franz Elienai S. Briones                              |\r\n"
+"| Date:    18 December 2026                                      |\r\n"
+"+----------------------------------------------------------------+\r\n";
+
+// Program state data
+typedef struct prog_state_type
+{
+	uint16_t tx_flags;
+	unsigned int state_id;
+
+	// Transmit stuff
+	struct platform_ro_buf_desc tx_desc[5];
+	uint16_t tx_nr_desc;
+	char tx_buf[1024];
+	unsigned int tx_buf_len;
+
+	// Receiver stuff
+	struct platform_usart_recv_data_type rx_info;
+	char rx_buf[16];
+
+    SystemMode_t system_mode;
+    MotorDirection_t set_motor_direction;
+    int trip_reason;
+    int set_speed;
+    int curr_speed;
+    MotorDirection_t curr_motor_direction;
+} prog_state_t;
+
+static void prog_loop_do_one_tx(prog_state_t *ps)
+{
+	if (platform_usart_cdc_tx_busy()) {
+		ps->tx_flags |= 0x8000;
+		return;
+	}
+	ps->tx_flags &= ~0x8000;
+	if (ps->tx_flags == 0) {
+		return;
+	}
+
+	ps->tx_nr_desc = 0;
+
+	if ((ps->tx_flags & 0x0001) != 0) {
+		ps->tx_flags &= ~0x0001;
+
+		ps->tx_buf_len = snprintf(
+			ps->tx_buf, sizeof(ps->tx_buf),
+			"%s",
+			banner_top
+		);
+
+		ps->tx_desc[ps->tx_nr_desc].buf = ps->tx_buf;
+		ps->tx_desc[ps->tx_nr_desc].len = ps->tx_buf_len;
+		ps->tx_nr_desc += 1;
+	}
+
+	if (ps->tx_nr_desc > 0) {
+		platform_usart_cdc_send_async(&ps->tx_desc[0], ps->tx_nr_desc);
+		ps->tx_flags |= 0x8000;
+	}
+}
+
+static void prog_loop_do_one_rx(prog_state_t *ps)
+{
+	switch (ps->state_id) {
+	case 0:
+		if (platform_usart_cdc_recv_async(ps->rx_buf, sizeof(ps->rx_buf))) {
+			ps->state_id += 1;
+		}
+		break;
+	case 1:
+		if (platform_usart_cdc_recv_get(&ps->rx_info)) {
+			ps->state_id += 1;
+		} else {
+			break;
+		}
+	case 2:
+		if ((ps->tx_flags & 0x8000) != 0) {
+			break;
+		}
+
+		if (ps->rx_info.len > 0) {
+			char c = ps->rx_info.buf[0];
+
+			// Refresh: <Ctrl>+E
+			if (c == 0x05) {
+				ps->tx_flags |= 0x0001;
+			}
+		}
+
+		ps->state_id = 0;
+		break;
+	default:
+		platform_do_sys_reset();
+	}
+}
+
+static void update_USART_data(prog_state_t *ps){
+    ps->system_mode = sys_mode;
+    ps->set_motor_direction = requested_dir;
+    // ps->trip_reason = trip_reason;
+    ps->set_speed = target_rpm;
+    ps->curr_speed = current_rpm;
+    ps->curr_motor_direction = active_dir;
+}
+
 int main(int argc, char** argv) {
     GCLK_REGS->GCLK_PCHCTRL[24] = GCLK_PCHCTRL_CHEN_Msk | GCLK_PCHCTRL_GEN_GCLK0; // TC2
     while ((GCLK_REGS->GCLK_PCHCTRL[24] & GCLK_PCHCTRL_CHEN_Msk) == 0);
@@ -20,19 +137,69 @@ int main(int argc, char** argv) {
     NVIC_EnableIRQ(TC0_IRQn);
     NVIC_SetPriority(TC2_IRQn, 3);
     NVIC_EnableIRQ(TC2_IRQn);
+    
+    uint32_t last_pot_ms = 0;
+
+    prog_state_t ps;                               // USART init
+    int evt = 0;
+    
+    memset(&ps, 0, sizeof(ps));
+    platform_init_early();
+    
+    platform_usart_cdc_init();
+    
+    platform_init_late();
+
+    int last_key_ms = 0;
+    bool terminal_active = false;
+    ps.tx_flags = 0x0001;
 
     if (BOOT_LOCAL_IF_OK){
         if (Trip_Is_Asserted()) Enter_Tripped();   // A1
         else                    Enter_Local();     // A1.1
+        update_USART_data(&ps);
     }
     else {
         Enter_Tripped();                           // A1
+        update_USART_data(&ps);
     }
 
-    uint32_t last_pot_ms = 0;
 
     while(1){
         uint32_t now_ms = system_ticks_ms;
+
+        if(terminal_active && (now_ms - last_key_ms > 15000)) {             // C2
+            terminal_active = false;
+            ps.tx_flags &= ~0x0001;
+        }
+
+        prog_loop_do_one_rx(&ps);
+
+        if (ps.rx_info.len > 0) {
+            char c = ps.rx_info.buf[0];
+            ps.rx_info.len = 0;
+
+            if (c == 0x05) { // <Ctrl>+E
+                last_key_ms = now_ms;
+                terminal_active = true;
+                ps.tx_flags |= 0x0001;
+            }
+            else if (terminal_active) {
+                last_key_ms = now_ms;
+            }
+        }
+
+        if (terminal_active) {
+			prog_loop_do_one_tx(&ps);
+		} else {
+			ps.tx_flags &= ~0x0001;
+			(void)platform_usart_cdc_tx_busy();
+		}
+
+        evt = platform_evt_get();
+		if ((evt & PLATFORM_EVT_PB_PRESS) != 0) {
+			ps.tx_flags |= 0x0001;
+		}
 
         Button_Update(&btn_pb,  (PORT_SEC_REGS->GROUP[0].PORT_IN & PIN_PB_CNANO) == 0, now_ms);
         Button_Update(&btn_sw1, (PORT_SEC_REGS->GROUP[0].PORT_IN & PIN_SW1) == 0, now_ms);
@@ -41,6 +208,7 @@ int main(int argc, char** argv) {
         // MILESTONE A2: nTRIP is checked on every pass
         if (sys_mode == MODE_LOCAL && Trip_Is_Asserted()) {
             Enter_Tripped();
+            update_USART_data(&ps);
         }
 
         if (sys_mode == MODE_TRIPPED) {
@@ -58,6 +226,7 @@ int main(int argc, char** argv) {
                 btn_pb.press_event = false;
                 if (!Trip_Is_Asserted()) {
                     Enter_Local();
+                    update_USART_data(&ps);
                 }
             }   
         }
@@ -71,7 +240,8 @@ int main(int argc, char** argv) {
 
             Process_Speed_Ramp(now_ms);
             Update_Indicators();
+            update_USART_data(&ps);
         }
     }
-    return (EXIT_SUCCESS);
+    return 1;
 }
