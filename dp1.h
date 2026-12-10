@@ -192,7 +192,7 @@ static void TC2_Initialize(void) {
 
     TC2_REGS->COUNT16.TC_CTRLA = TC_CTRLA_MODE_COUNT16 | TC_CTRLA_PRESCALER_DIV64 | TC_CTRLA_PRESCSYNC_PRESC;
     TC2_REGS->COUNT16.TC_WAVE = TC_WAVE_WAVEGEN_MFRQ;
-    TC2_REGS->COUNT16.TC_CC[0] = 62; // ~1 ms match period
+    TC2_REGS->COUNT16.TC_CC[0] = 375; // 1ms updated for raise PL of usart template
 
     while (TC2_REGS->COUNT16.TC_SYNCBUSY);
 

@@ -40,6 +40,34 @@ typedef struct prog_state_type
     MotorDirection_t curr_motor_direction;
 } prog_state_t;
 
+static const char *mode_str(SystemMode_t m) {
+    switch (m) {
+        case MODE_TRIPPED: return "Tripped";
+        case MODE_LOCAL:   return "Local";
+        default:           return "Remote";
+    }
+}
+
+static const char *dir_str(MotorDirection_t d) {
+    // Map your enum values cleanly to "OFF", "CW", "CCW"
+    if (d == DIR_CW)  return "CW";
+    if (d == DIR_CCW) return "CCW";
+    return "OFF";
+}
+
+static const char *trip_str(int reason) {
+    if (reason == 1) return "External";
+    return "None";
+}
+
+static bool prev_valid = false;
+static SystemMode_t prev_mode;
+static MotorDirection_t prev_set_dir;
+static int prev_trip;
+static int prev_set_spd;
+static int prev_curr_spd;
+static MotorDirection_t prev_curr_dir;
+
 static void prog_loop_do_one_tx(prog_state_t *ps)
 {
 	if (platform_usart_cdc_tx_busy()) {
@@ -58,14 +86,82 @@ static void prog_loop_do_one_tx(prog_state_t *ps)
 
 		ps->tx_buf_len = snprintf(
 			ps->tx_buf, sizeof(ps->tx_buf),
-			"%s",
-			banner_top
+            "%s"
+            "Mode: %-7s | SetDir: %-3s | Trip: %-8s | SetSpd: %4d | RampSpd: %4d | ActDir: %-3s\r\n",
+			banner_top,
+            mode_str(ps->system_mode),
+            dir_str(ps->set_motor_direction),
+            trip_str(ps->trip_reason),
+            ps->set_speed,
+            ps->curr_speed,
+            dir_str(ps->curr_motor_direction)
 		);
 
-		ps->tx_desc[ps->tx_nr_desc].buf = ps->tx_buf;
-		ps->tx_desc[ps->tx_nr_desc].len = ps->tx_buf_len;
-		ps->tx_nr_desc += 1;
-	}
+		prev_mode = ps->system_mode;
+        prev_set_dir = ps->set_motor_direction;
+        prev_trip = ps->trip_reason;
+        prev_set_spd = ps->set_speed;
+        prev_curr_spd = ps->curr_speed;
+        prev_curr_dir = ps->curr_motor_direction;
+        prev_valid = true;
+
+        ps->tx_desc[ps->tx_nr_desc].buf = ps->tx_buf;
+        ps->tx_desc[ps->tx_nr_desc].len = ps->tx_buf_len;
+        ps->tx_nr_desc += 1;
+	} else if ((ps->tx_flags & 0x0002U) != 0U) {                // update only when something has changed   
+        ps->tx_flags &= ~0x0002U;
+        ps->tx_buf_len = 0;
+
+        if (!prev_valid || ps->system_mode != prev_mode) {
+            ps->tx_buf_len += (unsigned int)snprintf(
+                ps->tx_buf + ps->tx_buf_len, sizeof(ps->tx_buf) - ps->tx_buf_len,
+                "\033[10;7H%-7s", mode_str(ps->system_mode)
+            );
+            prev_mode = ps->system_mode;
+        }
+        if (!prev_valid || ps->set_motor_direction != prev_set_dir) {
+            ps->tx_buf_len += (unsigned int)snprintf(
+                ps->tx_buf + ps->tx_buf_len, sizeof(ps->tx_buf) - ps->tx_buf_len,
+                "\033[10;25H%-3s", dir_str(ps->set_motor_direction)
+            );
+            prev_set_dir = ps->set_motor_direction;
+        }
+        if (!prev_valid || ps->trip_reason != prev_trip) {
+            ps->tx_buf_len += (unsigned int)snprintf(
+                ps->tx_buf + ps->tx_buf_len, sizeof(ps->tx_buf) - ps->tx_buf_len,
+                "\033[10;37H%-8s", trip_str(ps->trip_reason)
+            );
+            prev_trip = ps->trip_reason;
+        }
+        if (!prev_valid || ps->set_speed != prev_set_spd) {
+            ps->tx_buf_len += (unsigned int)snprintf(
+                ps->tx_buf + ps->tx_buf_len, sizeof(ps->tx_buf) - ps->tx_buf_len,
+                "\033[10;56H%4d", ps->set_speed
+            );
+            prev_set_spd = ps->set_speed;
+        }
+        if (!prev_valid || ps->curr_speed != prev_curr_spd) {
+            ps->tx_buf_len += (unsigned int)snprintf(
+                ps->tx_buf + ps->tx_buf_len, sizeof(ps->tx_buf) - ps->tx_buf_len,
+                "\033[10;70H%4d", ps->curr_speed
+            );
+            prev_curr_spd = ps->curr_speed;
+        }
+        if (!prev_valid || ps->curr_motor_direction != prev_curr_dir) {
+            ps->tx_buf_len += (unsigned int)snprintf(
+                ps->tx_buf + ps->tx_buf_len, sizeof(ps->tx_buf) - ps->tx_buf_len,
+                "\033[10;84H%-3s", dir_str(ps->curr_motor_direction)
+            );
+            prev_curr_dir = ps->curr_motor_direction;
+        }
+        prev_valid = true;
+
+        if (ps->tx_buf_len > 0U) {
+            ps->tx_desc[ps->tx_nr_desc].buf = ps->tx_buf;
+            ps->tx_desc[ps->tx_nr_desc].len = ps->tx_buf_len;
+            ps->tx_nr_desc += 1;
+        }
+    }
 
 	if (ps->tx_nr_desc > 0) {
 		platform_usart_cdc_send_async(&ps->tx_desc[0], ps->tx_nr_desc);
@@ -99,6 +195,14 @@ static void prog_loop_do_one_rx(prog_state_t *ps)
 			if (c == 0x05) {
 				ps->tx_flags |= 0x0001;
 			}
+            else if (c == 'w' || c == 'W') {            // for testing
+                ps->set_speed += 10;
+                ps->tx_flags |= 0x0002;
+            }
+            else if (c == 's' || c == 'S') {
+                ps->set_speed -= 10;
+                ps->tx_flags |= 0x0002;
+            }
 		}
 
 		ps->state_id = 0;
@@ -111,10 +215,22 @@ static void prog_loop_do_one_rx(prog_state_t *ps)
 static void update_USART_data(prog_state_t *ps){
     ps->system_mode = sys_mode;
     ps->set_motor_direction = requested_dir;
-    // ps->trip_reason = trip_reason;
+    ps->trip_reason = (sys_mode == MODE_TRIPPED) ? 1 : 0;
     ps->set_speed = target_rpm;
     ps->curr_speed = current_rpm;
     ps->curr_motor_direction = active_dir;
+
+    bool is_val_updated =
+        (ps->set_motor_direction != prev_set_dir) ||
+        (ps->system_mode != prev_mode) ||
+        (ps->trip_reason != prev_trip) ||
+        (ps->set_speed != prev_set_spd) ||
+        (ps->curr_speed != prev_curr_spd) ||
+        (ps->curr_motor_direction != prev_curr_dir);
+
+    if (is_val_updated) {
+        ps->tx_flags |= 0x0002;
+    }
 }
 
 int main(int argc, char** argv) {
@@ -150,8 +266,9 @@ int main(int argc, char** argv) {
     
     platform_init_late();
 
-    int last_key_ms = 0;
-    bool terminal_active = false;
+    int last_keypress_ms = system_ticks_ms;
+    int last_update_ms = system_ticks_ms;
+    bool terminal_active = true;
     ps.tx_flags = 0x0001;
 
     if (BOOT_LOCAL_IF_OK){
@@ -168,9 +285,9 @@ int main(int argc, char** argv) {
     while(1){
         uint32_t now_ms = system_ticks_ms;
 
-        if(terminal_active && (now_ms - last_key_ms > 15000)) {             // C2
+        if(terminal_active && (now_ms - last_keypress_ms > 15000)) {             // C2
             terminal_active = false;
-            ps.tx_flags &= ~0x0001;
+            ps.tx_flags &= ~(0x0001 | 0x0002); // Clear update flags
         }
 
         prog_loop_do_one_rx(&ps);
@@ -180,19 +297,23 @@ int main(int argc, char** argv) {
             ps.rx_info.len = 0;
 
             if (c == 0x05) { // <Ctrl>+E
-                last_key_ms = now_ms;
+                last_keypress_ms = now_ms;
                 terminal_active = true;
                 ps.tx_flags |= 0x0001;
             }
             else if (terminal_active) {
-                last_key_ms = now_ms;
+                last_keypress_ms = now_ms;
             }
         }
 
         if (terminal_active) {
+            if(now_ms - last_update_ms >= 3000) {
+                last_update_ms = now_ms;
+                update_USART_data(&ps);
+            }
 			prog_loop_do_one_tx(&ps);
 		} else {
-			ps.tx_flags &= ~0x0001;
+			ps.tx_flags &= ~(0x0001 | 0x0002); // Clear update flags
 			(void)platform_usart_cdc_tx_busy();
 		}
 
@@ -204,6 +325,10 @@ int main(int argc, char** argv) {
         Button_Update(&btn_pb,  (PORT_SEC_REGS->GROUP[0].PORT_IN & PIN_PB_CNANO) == 0, now_ms);
         Button_Update(&btn_sw1, (PORT_SEC_REGS->GROUP[0].PORT_IN & PIN_SW1) == 0, now_ms);
         Button_Update(&btn_sw3, (PORT_SEC_REGS->GROUP[0].PORT_IN & PIN_SW3) == 0, now_ms);
+
+        if (btn_pb.press_event || btn_sw1.press_event || btn_sw3.press_event) {
+            update_USART_data(&ps);
+        }
 
         // MILESTONE A2: nTRIP is checked on every pass
         if (sys_mode == MODE_LOCAL && Trip_Is_Asserted()) {
