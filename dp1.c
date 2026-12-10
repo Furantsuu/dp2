@@ -420,7 +420,7 @@ int main(int argc, char** argv) {
 
     __DMB();
     __enable_irq();
-    NVIC_SetPriority(TC0_IRQn, 2);   // STEP timing matters more than the 1 ms tick
+    NVIC_SetPriority(TC0_IRQn, 2);   
     NVIC_EnableIRQ(TC0_IRQn);
     NVIC_SetPriority(TC2_IRQn, 3);
     NVIC_EnableIRQ(TC2_IRQn);
