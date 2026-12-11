@@ -195,14 +195,26 @@ static void prog_loop_do_one_rx(prog_state_t *ps)
 			if (c == 0x05) {
 				ps->tx_flags |= 0x0001;
 			}
-            else if (c == 'w' || c == 'W') {            // for testing
-                ps->set_speed += 10;
-                ps->tx_flags |= 0x0002;
-            }
-            else if (c == 's' || c == 'S') {
-                ps->set_speed -= 10;
-                ps->tx_flags |= 0x0002;
-            }
+            else if (c == '\033' && ps->rx_info.len >= 3) {
+				if (ps->rx_info.buf[1] == '[') {
+					char dir = ps->rx_info.buf[2];
+					if (dir == 'A') { // UP arrow                       // D5
+                        if (ps->set_speed < 100) ps->set_speed += 10;
+                        ps->tx_flags |= 0x0002;
+					} else if (dir == 'B') { // DOWN arrow
+                        if (ps->set_speed > 0) ps->set_speed -= 10;
+                        ps->tx_flags |= 0x0002;
+					} else if (dir == 'C') { // RIGHT arrow
+                        if (ps->set_motor_direction == DIR_OFF) ps->set_motor_direction = DIR_CW;
+                        else if (ps->set_motor_direction == DIR_CCW) ps->set_motor_direction = DIR_OFF;
+                        ps->tx_flags |= 0x0002;
+                    } else if (dir == 'D') { // LEFT arrow
+                        if (ps->set_motor_direction == DIR_OFF) ps->set_motor_direction = DIR_CCW;
+                        else if (ps->set_motor_direction == DIR_CW) ps->set_motor_direction = DIR_OFF;
+                        ps->tx_flags |= 0x0002;
+                    }
+				}
+			}
 		}
 
 		ps->state_id = 0;
@@ -360,7 +372,7 @@ int main(int argc, char** argv) {
 
             if (now_ms - last_pot_ms >= POT_SAMPLE_MS) {   // B2 / B3
                 last_pot_ms = now_ms;
-                pot_speed_rpm = Process_Potentiometer_Speed(ADC_Read_Potentiometer());
+                pot_speed_rpm = ps.set_speed;
             }
 
             Process_Speed_Ramp(now_ms);
