@@ -195,6 +195,7 @@ static void prog_loop_do_one_rx(prog_state_t *ps)
 			if (c == 0x05) {
 				ps->tx_flags |= 0x0001;
 			}
+
             else if (c == '\033' && ps->rx_info.len >= 3) {
 				if (ps->rx_info.buf[1] == '[') {
 					char dir = ps->rx_info.buf[2];
@@ -248,9 +249,18 @@ static void update_USART_data(prog_state_t *ps){
 int main(int argc, char** argv) {
     GCLK_REGS->GCLK_PCHCTRL[24] = GCLK_PCHCTRL_CHEN_Msk | GCLK_PCHCTRL_GEN_GCLK0; // TC2
     while ((GCLK_REGS->GCLK_PCHCTRL[24] & GCLK_PCHCTRL_CHEN_Msk) == 0);
+    
+    platform_init_early();
+    EIC_Initialize();
+    EVSYS_Initialize_nTRIP();
+    
+    platform_usart_cdc_init();
+    
+    platform_init_late();
 
     GPIO_init();
     TC0_Initialize();
+    TC1_Initialize();
     TC2_Initialize();
     ADC_Initialize();
 
@@ -265,6 +275,8 @@ int main(int argc, char** argv) {
     NVIC_EnableIRQ(TC0_IRQn);
     NVIC_SetPriority(TC2_IRQn, 3);
     NVIC_EnableIRQ(TC2_IRQn);
+    NVIC_SetPriority(TC1_IRQn, 4);
+    NVIC_EnableIRQ(TC1_IRQn);
     
     uint32_t last_pot_ms = 0;
 
@@ -272,11 +284,6 @@ int main(int argc, char** argv) {
     int evt = 0;
     
     memset(&ps, 0, sizeof(ps));
-    platform_init_early();
-    
-    platform_usart_cdc_init();
-    
-    platform_init_late();
 
     int last_keypress_ms = system_ticks_ms;
     int last_update_ms = system_ticks_ms;
@@ -313,6 +320,13 @@ int main(int argc, char** argv) {
                 terminal_active = true;
                 ps.tx_flags |= 0x0001;
             }
+            else if (c == 0x20 && sys_mode == MODE_TRIPPED) {
+                if (!Trip_Is_Asserted()){
+                    Enter_Local();
+                    update_USART_data(&ps);
+                }
+                ps.tx_flags |= 0x0002;
+            }
             else if (terminal_active) {
                 last_keypress_ms = now_ms;
             }
@@ -343,7 +357,7 @@ int main(int argc, char** argv) {
         }
 
         // MILESTONE A2: nTRIP is checked on every pass
-        if (sys_mode == MODE_LOCAL && Trip_Is_Asserted()) {
+        if ((sys_mode == MODE_LOCAL || sys_mode == MODE_REMOTE) && Trip_Is_Asserted()) {
             Enter_Tripped();
             update_USART_data(&ps);
         }
@@ -357,25 +371,23 @@ int main(int argc, char** argv) {
             }
             btn_sw1.press_event = false;
             btn_sw3.press_event = false;
+            btn_pb.press_event = false;
 
             // MILESTONE A4: leave Tripped only on a fresh press while nTRIP is clear
-            if (btn_pb.press_event) {
-                btn_pb.press_event = false;
-                if (!Trip_Is_Asserted()) {
-                    Enter_Local();
-                    update_USART_data(&ps);
-                }
-            }   
         }
-        else { // MILESTONE A5: MODE_LOCAL
+        else if (sys_mode == MODE_LOCAL) { // MILESTONE A5: MODE_LOCAL
             Process_B1_Interlock();
 
             if (now_ms - last_pot_ms >= POT_SAMPLE_MS) {   // B2 / B3
                 last_pot_ms = now_ms;
-                pot_speed_rpm = ps.set_speed;
+                pot_speed_rpm = Process_Potentiometer_Speed(ADC_Read_Potentiometer());
             }
 
             Process_Speed_Ramp(now_ms);
+            Update_Indicators();
+            update_USART_data(&ps);
+        }
+        else if (sys_mode == MODE_REMOTE) { // C3: MODE_REMOTE
             Update_Indicators();
             update_USART_data(&ps);
         }

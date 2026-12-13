@@ -28,7 +28,7 @@
 #define RAMP_STEP_RPM         1.5f
 #define RAMP_INTERVAL_MS      20UL
 #define STEPS_PER_REV         400.0f      // 0.9 deg/step. Put the gear ratio in here if your spec has one
-#define STEP_TIMER_HZ         500000UL    // GCLK0 4 MHz / DIV8
+#define STEP_TIMER_HZ         3000000UL    // GCLK0 24 MHz / DIV8
 
 #define POT_SAMPLE_MS         10UL
 #define ADC_HYSTERESIS_COUNTS 6           // 16 mV / (3.3 V / 1024) = 4.97 counts, rounded up
@@ -38,9 +38,18 @@
 #define DIR_LEVEL_CW          1           // DRV.DIR level for CW, flip if the shaft turns the wrong way
 #define BOOT_LOCAL_IF_OK      1           // 1 = A1.1, boot into Local if nTRIP is clear. 0 = always boot Tripped
 
+#define NTRIP_EDGE_TIMEOUT_MS   20U
+#define NTRIP_MIN_PERIOD_TICKS  762U
+#define NTRIP_MAX_PERIOD_TICKS  844U
+#define NTRIP_MIN_DUTY_X100     6200U
+#define NTRIP_MAX_DUTY_X100     7200U
+
+static volatile bool ntrip_has_prev_rise = false;
+
 typedef enum {
     MODE_TRIPPED,
-    MODE_LOCAL
+    MODE_LOCAL,
+    MODE_REMOTE             // C3
 } SystemMode_t;
 
 typedef enum {
@@ -74,6 +83,16 @@ static uint16_t step_cc_applied = 0;
 
 static Button_t btn_pb, btn_sw1, btn_sw3;
 
+typedef struct {
+    volatile uint16_t last_rise_cc;
+    volatile uint16_t period_ticks;
+    volatile uint16_t high_ticks;
+    volatile uint32_t last_edge_ms;
+    volatile bool     valid_cycle;
+} ntrip_pwm_t;
+
+static volatile ntrip_pwm_t ntrip_pwm = {0};
+
 /* ---------------------------------------------------------------- GPIO */
 
 void GPIO_init(void){
@@ -84,9 +103,10 @@ void GPIO_init(void){
     PORT_SEC_REGS->GROUP[0].PORT_OUTCLR = DRV_STEP_PIN | DRV_DIR_PIN;
 
     // nTRIP is driven by the motor circuit: input only, NO internal pull-up.
-    // A pull-up makes the line read "clear" when the motor board loses power or is not driving it.
+    // PWM pin for ntrip
     PORT_SEC_REGS->GROUP[1].PORT_DIRCLR = DRV_nTRIP_PIN;
-    PORT_SEC_REGS->GROUP[1].PORT_PINCFG[22] = PORT_PINCFG_INEN_Msk;
+    PORT_SEC_REGS->GROUP[1].PORT_PINCFG[22] = PORT_PINCFG_INEN_Msk | PORT_PINCFG_PMUXEN_Msk;
+    PORT_SEC_REGS->GROUP[1].PORT_PMUX[11] = (PORT_SEC_REGS->GROUP[1].PORT_PMUX[11] & ~PORT_PMUX_PMUXE_Msk) | PORT_PMUX_PMUXE_A;
 
     // LEDs
     PORT_SEC_REGS->GROUP[0].PORT_DIRSET = LED_CNANO_PIN | LED_R_PIN | LED_G_PIN;
@@ -107,7 +127,32 @@ void GPIO_init(void){
 }
 
 static bool Trip_Is_Asserted(void) {
-    return (PORT_SEC_REGS->GROUP[1].PORT_IN & DRV_nTRIP_PIN) == 0;
+    uint32_t now_ms = system_ticks_ms;
+
+    __disable_irq();
+    uint32_t last_edge = ntrip_pwm.last_edge_ms;
+    uint16_t period    = ntrip_pwm.period_ticks;
+    uint16_t high      = ntrip_pwm.high_ticks;
+    bool     ready     = ntrip_pwm.valid_cycle;
+    __enable_irq();
+
+    // missing / stuck high / stuck low signal -> trip asserted
+    if ((now_ms - last_edge) > NTRIP_EDGE_TIMEOUT_MS || !ready || period == 0U) {
+        return true;
+    }
+
+    // 3.74 kHz +-5% (period in ticks at 3 MHz)
+    // if (period < NTRIP_MIN_PERIOD_TICKS || period > NTRIP_MAX_PERIOD_TICKS) {
+    //     return true;
+    // }
+
+    // Duty cycle check: 67% +-5% (62% to 72% => 6200 to 7200 in x100%)
+    // uint32_t duty_x100 = ((uint32_t)high * 10000U) / (uint32_t)period;
+    // if (duty_x100 < NTRIP_MIN_DUTY_X100 || duty_x100 > NTRIP_MAX_DUTY_X100) {
+    //     return true;
+    // }
+
+    return false;
 }
 
 static void Set_Rgb(bool r, bool g, bool b) {
@@ -184,6 +229,39 @@ static void TC0_Initialize(void) {
     // left disabled, Step_Update() starts it
 }
 
+volatile uint32_t tc1_hit_count = 0;
+volatile uint16_t tc1_last_cap  = 0;
+volatile bool     tc1_last_pin  = false;
+
+static void TC1_Initialize(void) {
+    MCLK_REGS->MCLK_APBCMASK |= MCLK_APBCMASK_TC1_Msk;
+
+    // Route GCLK0 (24 MHz) to TC1 peripheral channel so TC1 ticks
+    GCLK_REGS->GCLK_PCHCTRL[TC1_GCLK_ID] =
+        GCLK_PCHCTRL_CHEN_Msk | GCLK_PCHCTRL_GEN_GCLK0;
+    while ((GCLK_REGS->GCLK_PCHCTRL[TC1_GCLK_ID] & GCLK_PCHCTRL_CHEN_Msk) == 0U);
+
+    TC1_REGS->COUNT16.TC_CTRLA = TC_CTRLA_SWRST_Msk;
+    while (TC1_REGS->COUNT16.TC_SYNCBUSY & TC_SYNCBUSY_SWRST_Msk);
+
+    // 24 MHz / DIV8 = 3 MHz (~802 ticks/period @ 3.74 kHz); enable CC0 (period) & CC1 (high)
+    TC1_REGS->COUNT16.TC_CTRLA =
+        TC_CTRLA_MODE_COUNT16 |
+        TC_CTRLA_PRESCALER_DIV8 |
+        TC_CTRLA_PRESCSYNC_PRESC |
+        TC_CTRLA_CAPTEN0_Msk |
+        TC_CTRLA_CAPTEN1_Msk;
+
+    TC1_REGS->COUNT16.TC_EVCTRL = TC_EVCTRL_TCEI_Msk | TC_EVCTRL_EVACT_PPW;
+
+    while (TC1_REGS->COUNT16.TC_SYNCBUSY);
+
+    TC1_REGS->COUNT16.TC_INTENSET = TC_INTENSET_MC0_Msk | TC_INTENSET_MC1_Msk;
+
+    TC1_REGS->COUNT16.TC_CTRLA |= TC_CTRLA_ENABLE_Msk;
+    while (TC1_REGS->COUNT16.TC_SYNCBUSY & TC_SYNCBUSY_ENABLE_Msk);
+}
+
 static void TC2_Initialize(void) {
     MCLK_REGS->MCLK_APBCMASK |= MCLK_APBCMASK_TC2_Msk;
 
@@ -200,6 +278,43 @@ static void TC2_Initialize(void) {
 
     TC2_REGS->COUNT16.TC_CTRLA |= TC_CTRLA_ENABLE_Msk;
     while (TC2_REGS->COUNT16.TC_SYNCBUSY & TC_SYNCBUSY_ENABLE_Msk);
+}
+
+static void EVSYS_Initialize_nTRIP(void) {
+    MCLK_REGS->MCLK_APBCMASK |= MCLK_APBCMASK_EVSYS_Msk;
+
+    EVSYS_SEC_REGS->EVSYS_USER[EVENT_ID_USER_TC1_EVU] = 0x01;
+    EVSYS_SEC_REGS->CHANNEL[0].EVSYS_CHANNEL = 0x217;
+}
+
+static void EIC_Initialize(void) {
+    MCLK_REGS->MCLK_APBAMASK |= MCLK_APBAMASK_EIC_Msk;
+    EIC_SEC_REGS->EIC_CONFIG0 =
+        (EIC_SEC_REGS->EIC_CONFIG0 & ~(0xFUL << 24)) | (0x3UL << 24);
+    EIC_SEC_REGS->EIC_EVCTRL |= (1 << 6);
+}
+
+void __attribute__((interrupt())) TC1_Handler(void) {
+    uint32_t intflag = TC1_REGS->COUNT16.TC_INTFLAG;
+
+    if (intflag & TC_INTFLAG_MC0_Msk) {
+        uint16_t p = (uint16_t)TC1_REGS->COUNT16.TC_CC[0];
+        if (p != 0U) {
+            ntrip_pwm.period_ticks = p;
+            ntrip_pwm.last_edge_ms = system_ticks_ms;
+        }
+        TC1_REGS->COUNT16.TC_INTFLAG = TC_INTFLAG_MC0_Msk;
+    }
+
+    if (intflag & TC_INTFLAG_MC1_Msk) {
+        uint16_t h = (uint16_t)TC1_REGS->COUNT16.TC_CC[1];
+        if (h != 0U) {
+            ntrip_pwm.high_ticks = h;
+            ntrip_pwm.valid_cycle = true;
+            ntrip_pwm.last_edge_ms = system_ticks_ms;
+        }
+        TC1_REGS->COUNT16.TC_INTFLAG = TC_INTFLAG_MC1_Msk;
+    }
 }
 
 /* ---------------------------------------------------------- STEP output */
