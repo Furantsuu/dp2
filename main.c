@@ -226,6 +226,7 @@ static void prog_loop_do_one_rx(prog_state_t *ps)
 }
 
 static void update_USART_data(prog_state_t *ps){
+    dbg_where = 4;
     ps->system_mode = sys_mode;
     ps->set_motor_direction = requested_dir;
     ps->trip_reason = (sys_mode == MODE_TRIPPED) ? 1 : 0;
@@ -305,13 +306,15 @@ int main(int argc, char** argv) {
 
 
     while(1){
+        dbg_where = 0;     
         uint32_t now_ms = system_ticks_ms;
 
         if(terminal_active && (now_ms - last_keypress_ms > 15000)) {             // C2
             terminal_active = false;
             ps.tx_flags &= ~(0x0001 | 0x0002); // Clear update flags
         }
-
+        
+        dbg_where = 1;
         prog_loop_do_one_rx(&ps);
 
         if (ps.rx_info.len > 0) {
@@ -345,6 +348,7 @@ int main(int argc, char** argv) {
                 last_update_ms = now_ms;
                 update_USART_data(&ps);
             }
+            dbg_where = 2;
 			prog_loop_do_one_tx(&ps);
 		} else {
 			ps.tx_flags &= ~(0x0001 | 0x0002); // Clear update flags
@@ -384,6 +388,7 @@ int main(int argc, char** argv) {
 
             if (now_ms - last_pot_ms >= POT_SAMPLE_MS) {   // B2 / B3
                 last_pot_ms = now_ms;
+                dbg_where = 3;
                 pot_speed_rpm = Process_Potentiometer_Speed(ADC_Read_Potentiometer());
             }
 

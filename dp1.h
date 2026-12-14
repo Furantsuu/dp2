@@ -44,7 +44,16 @@
 #define NTRIP_MIN_DUTY_X100     6200U
 #define NTRIP_MAX_DUTY_X100     7200U
 
-#define NTRIP_BAD_MS  5U
+#define NTRIP_LOSS_MS  20U
+
+volatile uint32_t dbg_edges = 0, dbg_good = 0, dbg_rej = 0, dbg_missed_fall = 0;
+volatile uint16_t dbg_bad_dt = 0, dbg_bad_h = 0;
+
+volatile uint8_t  dbg_where = 0;            // set by main: what it is doing
+volatile uint16_t dbg_prev_now = 0;
+volatile uint32_t dbg_stalls = 0;
+volatile uint16_t dbg_max_gap = 0;
+volatile uint8_t  dbg_stall_where = 0;
 
 static volatile bool ntrip_has_prev_rise = false;
 
@@ -83,14 +92,15 @@ volatile uint16_t step_cc = 0;
 volatile bool step_running = false;
 static uint16_t step_cc_applied = 0;
 
-static Button_t btn_pb, btn_sw1, btn_sw3;
+static Button_t btn_pb, btn_sw1, btn_sw3; 
 
 typedef struct {
     volatile uint16_t last_rise_cc;
     volatile uint16_t period_ticks;
     volatile uint16_t high_ticks;
     volatile uint32_t last_edge_ms;
-    volatile bool     valid_cycle;
+    volatile uint32_t last_good_ms;     // new
+    volatile bool     valid_cycle;      // now means "at least one good cycle seen"
 } ntrip_pwm_t;
 
 static volatile ntrip_pwm_t ntrip_pwm = {0};
@@ -128,55 +138,18 @@ void GPIO_init(void){
     PORT_SEC_REGS->GROUP[0].PORT_OUTSET = PIN_SW1 | PIN_SW3;
 }
 
-static uint8_t trip_bad_count = 0;
-volatile uint8_t  trip_why = 0;      // 1=timeout/!ready 2=period 3=duty
-volatile uint16_t dbg_period, dbg_high;
-
 static bool Trip_Check_Once(void) {
     __disable_irq();
     uint32_t now_ms    = system_ticks_ms;
-    uint32_t last_edge = ntrip_pwm.last_edge_ms;
-    uint16_t period    = ntrip_pwm.period_ticks;
-    uint16_t high      = ntrip_pwm.high_ticks;
-    bool ready         = ntrip_pwm.valid_cycle;
+    uint32_t last_good = ntrip_pwm.last_good_ms;
+    bool     ready     = ntrip_pwm.valid_cycle;
     __enable_irq();
-    dbg_period = ntrip_pwm.period_ticks;
-    dbg_high   = ntrip_pwm.high_ticks;
 
-    if ((now_ms >= last_edge && (now_ms - last_edge) > NTRIP_EDGE_TIMEOUT_MS) ||
-        !ready || period == 0U || high == 0U || high >= period) {
-        trip_why = 1;
-        return true;
-    }
-    if (period < NTRIP_MIN_PERIOD_TICKS || period > NTRIP_MAX_PERIOD_TICKS) {
-        trip_why = 2;
-        return true;
-    }
-
-    uint32_t duty_x100 = ((uint32_t)high * 10000U) / period;
-    if (duty_x100 < NTRIP_MIN_DUTY_X100 || duty_x100 > NTRIP_MAX_DUTY_X100) {
-        trip_why = 3;
-        return true;
-    }
-    trip_why = 0;
-    return false;
+    return !ready || (now_ms - last_good) > NTRIP_LOSS_MS;
 }
 
-static bool     trip_bad_active   = false;
-static uint32_t trip_bad_since_ms = 0;
-
 static bool Trip_Is_Asserted(void) {
-    uint32_t now = system_ticks_ms;
-
-    if (!Trip_Check_Once()) {          // good cycle: clear immediately
-        trip_bad_active = false;
-        return false;
-    }
-    if (!trip_bad_active) {            // first bad snapshot: start the clock
-        trip_bad_active   = true;
-        trip_bad_since_ms = now;
-    }
-    return (now - trip_bad_since_ms) >= NTRIP_BAD_MS;
+    return Trip_Check_Once();
 }
 
 static void Set_Rgb(bool r, bool g, bool b) {
@@ -271,6 +244,7 @@ static void TC1_Initialize(void) {
     ntrip_pwm.high_ticks = 0;
     ntrip_pwm.last_edge_ms = 0;
     ntrip_pwm.valid_cycle = false;
+    ntrip_pwm.last_good_ms = 0;
 
     // Free-running 16-bit counter at 24 MHz / 8 = 3 MHz
     TC1_REGS->COUNT16.TC_CTRLA =
@@ -329,20 +303,42 @@ static volatile bool ntrip_waiting_fall = false;
 
 void __attribute__((interrupt())) EIC_EXTINT_6_Handler(void) {
     EIC_SEC_REGS->EIC_INTFLAG = (1UL << 6);
+    dbg_edges++;
 
     TC1_REGS->COUNT16.TC_CTRLBSET = TC_CTRLBSET_CMD_READSYNC;
     while (TC1_REGS->COUNT16.TC_SYNCBUSY & TC_SYNCBUSY_COUNT_Msk);
     uint16_t now = (uint16_t)TC1_REGS->COUNT16.TC_COUNT;
 
+    uint16_t gap = (uint16_t)(now - dbg_prev_now);
+    dbg_prev_now = now;
+    if (gap > 2000U) {                          // more than 0.67 ms between edge interrupts
+        dbg_stalls++;
+        if (gap > dbg_max_gap) { dbg_max_gap = gap; dbg_stall_where = dbg_where; }
+    }
+
     bool pin_high = (PORT_SEC_REGS->GROUP[1].PORT_IN & DRV_nTRIP_PIN) != 0U;
     ntrip_pwm.last_edge_ms = system_ticks_ms;
 
     if (pin_high) {
-        if (ntrip_has_prev_rise && !ntrip_waiting_fall) {
-            uint16_t dt = (uint16_t)(now - ntrip_pwm.last_rise_cc);
-            if (dt > 100U && dt < 2000U && ntrip_pwm.high_ticks < dt) {
-                ntrip_pwm.period_ticks = dt;
-                ntrip_pwm.valid_cycle  = true;
+        if (ntrip_has_prev_rise) {
+            if (ntrip_waiting_fall) {
+                dbg_missed_fall++;                 // two rising edges with no falling edge between them
+            } else {
+                uint16_t dt = (uint16_t)(now - ntrip_pwm.last_rise_cc);
+                uint16_t h  = ntrip_pwm.high_ticks;
+                bool ok = false;
+                if (dt >= NTRIP_MIN_PERIOD_TICKS && dt <= NTRIP_MAX_PERIOD_TICKS && h != 0U && h < dt) {
+                    uint32_t duty = ((uint32_t)h * 10000U) / dt;
+                    ok = (duty >= NTRIP_MIN_DUTY_X100 && duty <= NTRIP_MAX_DUTY_X100);
+                }
+                if (ok) {
+                    ntrip_pwm.period_ticks = dt;
+                    ntrip_pwm.last_good_ms = system_ticks_ms;
+                    ntrip_pwm.valid_cycle  = true;
+                    dbg_good++;
+                } else {
+                    dbg_rej++; dbg_bad_dt = dt; dbg_bad_h = h;
+                }
             }
         }
         ntrip_pwm.last_rise_cc = now;
@@ -512,7 +508,6 @@ void Enter_Tripped(void){
 
 // B1: starts OFF, driver disabled, green
 void Enter_Local(void){
-    trip_bad_active = false;
     sys_mode = MODE_LOCAL;
 
     Step_Stop();
