@@ -127,30 +127,30 @@ void GPIO_init(void){
 }
 
 static bool Trip_Is_Asserted(void) {
-    uint32_t now_ms = system_ticks_ms;
-
     __disable_irq();
+    uint32_t now_ms = system_ticks_ms;
     uint32_t last_edge = ntrip_pwm.last_edge_ms;
     uint16_t period    = ntrip_pwm.period_ticks;
     uint16_t high      = ntrip_pwm.high_ticks;
-    bool     ready     = ntrip_pwm.valid_cycle;
+    bool ready         = ntrip_pwm.valid_cycle;
     __enable_irq();
 
-    // missing / stuck high / stuck low signal -> trip asserted
-    if ((now_ms - last_edge) > NTRIP_EDGE_TIMEOUT_MS || !ready || period == 0U) {
+    if ((now_ms - last_edge) > NTRIP_EDGE_TIMEOUT_MS ||
+        !ready || period == 0U || high == 0U || high >= period) {
         return true;
     }
 
-    // 3.74 kHz +-5% (period in ticks at 3 MHz)
-    // if (period < NTRIP_MIN_PERIOD_TICKS || period > NTRIP_MAX_PERIOD_TICKS) {
-    //     return true;
-    // }
+    if (period < NTRIP_MIN_PERIOD_TICKS ||
+        period > NTRIP_MAX_PERIOD_TICKS) {
+        return true;
+    }
 
-    // Duty cycle check: 67% +-5% (62% to 72% => 6200 to 7200 in x100%)
-    // uint32_t duty_x100 = ((uint32_t)high * 10000U) / (uint32_t)period;
-    // if (duty_x100 < NTRIP_MIN_DUTY_X100 || duty_x100 > NTRIP_MAX_DUTY_X100) {
-    //     return true;
-    // }
+    uint32_t duty_x100 = ((uint32_t)high * 10000U) / period;
+
+    if (duty_x100 < NTRIP_MIN_DUTY_X100 ||
+        duty_x100 > NTRIP_MAX_DUTY_X100) {
+        return true;
+    }
 
     return false;
 }
@@ -236,7 +236,7 @@ volatile bool     tc1_last_pin  = false;
 static void TC1_Initialize(void) {
     MCLK_REGS->MCLK_APBCMASK |= MCLK_APBCMASK_TC1_Msk;
 
-    // Route GCLK0 (24 MHz) to TC1 peripheral channel so TC1 ticks
+    // GCLK0 = 24 MHz
     GCLK_REGS->GCLK_PCHCTRL[TC1_GCLK_ID] =
         GCLK_PCHCTRL_CHEN_Msk | GCLK_PCHCTRL_GEN_GCLK0;
     while ((GCLK_REGS->GCLK_PCHCTRL[TC1_GCLK_ID] & GCLK_PCHCTRL_CHEN_Msk) == 0U);
@@ -244,22 +244,38 @@ static void TC1_Initialize(void) {
     TC1_REGS->COUNT16.TC_CTRLA = TC_CTRLA_SWRST_Msk;
     while (TC1_REGS->COUNT16.TC_SYNCBUSY & TC_SYNCBUSY_SWRST_Msk);
 
-    // 24 MHz / DIV8 = 3 MHz (~802 ticks/period @ 3.74 kHz); enable CC0 (period) & CC1 (high)
+    ntrip_has_prev_rise = false;
+    ntrip_pwm.period_ticks = 0;
+    ntrip_pwm.high_ticks = 0;
+    ntrip_pwm.last_edge_ms = 0;
+    ntrip_pwm.valid_cycle = false;
+
+    // 24 MHz / 8 = 3 MHz timer clock (3.74 kHz -> ~802 ticks/period, 67% -> ~537 ticks high)
     TC1_REGS->COUNT16.TC_CTRLA =
         TC_CTRLA_MODE_COUNT16 |
         TC_CTRLA_PRESCALER_DIV8 |
-        TC_CTRLA_PRESCSYNC_PRESC |
+        TC_CTRLA_PRESCSYNC_GCLK |
         TC_CTRLA_CAPTEN0_Msk |
         TC_CTRLA_CAPTEN1_Msk;
 
-    TC1_REGS->COUNT16.TC_EVCTRL = TC_EVCTRL_TCEI_Msk | TC_EVCTRL_EVACT_PPW;
+    TC1_REGS->COUNT16.TC_EVCTRL =
+        TC_EVCTRL_TCEI_Msk |
+        TC_EVCTRL_EVACT_PPW;
 
     while (TC1_REGS->COUNT16.TC_SYNCBUSY);
 
-    TC1_REGS->COUNT16.TC_INTENSET = TC_INTENSET_MC0_Msk | TC_INTENSET_MC1_Msk;
+    TC1_REGS->COUNT16.TC_INTFLAG =
+        TC_INTFLAG_MC0_Msk | TC_INTFLAG_MC1_Msk | TC_INTFLAG_OVF_Msk;
+
+    TC1_REGS->COUNT16.TC_INTENSET =
+        TC_INTENSET_MC0_Msk | TC_INTENSET_MC1_Msk | TC_INTENSET_OVF_Msk;
 
     TC1_REGS->COUNT16.TC_CTRLA |= TC_CTRLA_ENABLE_Msk;
     while (TC1_REGS->COUNT16.TC_SYNCBUSY & TC_SYNCBUSY_ENABLE_Msk);
+
+    NVIC_ClearPendingIRQ(TC1_IRQn);
+    NVIC_SetPriority(TC1_IRQn, 1);
+    NVIC_EnableIRQ(TC1_IRQn);
 }
 
 static void TC2_Initialize(void) {
@@ -289,31 +305,47 @@ static void EVSYS_Initialize_nTRIP(void) {
 
 static void EIC_Initialize(void) {
     MCLK_REGS->MCLK_APBAMASK |= MCLK_APBAMASK_EIC_Msk;
+
+    // 0xC = FILTEN6 (bit 27, 3-sample majority filter @ 4 MHz = 750 ns) | SENSE6 = 0x4 (HIGH level)
     EIC_SEC_REGS->EIC_CONFIG0 =
-        (EIC_SEC_REGS->EIC_CONFIG0 & ~(0xFUL << 24)) | (0x3UL << 24);
-    EIC_SEC_REGS->EIC_EVCTRL |= (1 << 6);
+        (EIC_SEC_REGS->EIC_CONFIG0 & ~(0xFUL << 24)) | (0xCUL << 24);
+    EIC_SEC_REGS->EIC_ASYNCH &= ~(1UL << 6);
+    EIC_SEC_REGS->EIC_EVCTRL |= (1UL << 6);
 }
 
 void __attribute__((interrupt())) TC1_Handler(void) {
     uint32_t intflag = TC1_REGS->COUNT16.TC_INTFLAG;
 
+    if (intflag & TC_INTFLAG_OVF_Msk) {
+        TC1_REGS->COUNT16.TC_INTFLAG = TC_INTFLAG_OVF_Msk;
+        ntrip_has_prev_rise = false;
+        ntrip_pwm.valid_cycle = false;
+        return;
+    }
+
     if (intflag & TC_INTFLAG_MC0_Msk) {
         uint16_t p = (uint16_t)TC1_REGS->COUNT16.TC_CC[0];
-        if (p != 0U) {
+        TC1_REGS->COUNT16.TC_INTFLAG = TC_INTFLAG_MC0_Msk;
+
+        if (!ntrip_has_prev_rise) {
+            // Discard first partial interval before initial rising edge
+            ntrip_has_prev_rise = true;
+            ntrip_pwm.valid_cycle = false;
+        } else if (p != 0U) {
             ntrip_pwm.period_ticks = p;
             ntrip_pwm.last_edge_ms = system_ticks_ms;
         }
-        TC1_REGS->COUNT16.TC_INTFLAG = TC_INTFLAG_MC0_Msk;
     }
 
     if (intflag & TC_INTFLAG_MC1_Msk) {
         uint16_t h = (uint16_t)TC1_REGS->COUNT16.TC_CC[1];
-        if (h != 0U) {
+        TC1_REGS->COUNT16.TC_INTFLAG = TC_INTFLAG_MC1_Msk;
+
+        if (ntrip_has_prev_rise && h != 0U && ntrip_pwm.period_ticks != 0U) {
             ntrip_pwm.high_ticks = h;
             ntrip_pwm.valid_cycle = true;
             ntrip_pwm.last_edge_ms = system_ticks_ms;
         }
-        TC1_REGS->COUNT16.TC_INTFLAG = TC_INTFLAG_MC1_Msk;
     }
 }
 

@@ -275,8 +275,6 @@ int main(int argc, char** argv) {
     NVIC_EnableIRQ(TC0_IRQn);
     NVIC_SetPriority(TC2_IRQn, 3);
     NVIC_EnableIRQ(TC2_IRQn);
-    NVIC_SetPriority(TC1_IRQn, 4);
-    NVIC_EnableIRQ(TC1_IRQn);
     
     uint32_t last_pot_ms = 0;
 
