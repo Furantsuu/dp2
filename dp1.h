@@ -126,33 +126,40 @@ void GPIO_init(void){
     PORT_SEC_REGS->GROUP[0].PORT_OUTSET = PIN_SW1 | PIN_SW3;
 }
 
-static bool Trip_Is_Asserted(void) {
+static uint8_t trip_bad_count = 0;
+
+static bool Trip_Check_Once(void) {
     __disable_irq();
-    uint32_t now_ms = system_ticks_ms;
+    uint32_t now_ms    = system_ticks_ms;
     uint32_t last_edge = ntrip_pwm.last_edge_ms;
     uint16_t period    = ntrip_pwm.period_ticks;
     uint16_t high      = ntrip_pwm.high_ticks;
     bool ready         = ntrip_pwm.valid_cycle;
     __enable_irq();
 
-    if ((now_ms - last_edge) > NTRIP_EDGE_TIMEOUT_MS ||
+    if ((now_ms >= last_edge && (now_ms - last_edge) > NTRIP_EDGE_TIMEOUT_MS) ||
         !ready || period == 0U || high == 0U || high >= period) {
         return true;
     }
-
-    if (period < NTRIP_MIN_PERIOD_TICKS ||
-        period > NTRIP_MAX_PERIOD_TICKS) {
+    if (period < NTRIP_MIN_PERIOD_TICKS || period > NTRIP_MAX_PERIOD_TICKS) {
         return true;
     }
 
     uint32_t duty_x100 = ((uint32_t)high * 10000U) / period;
-
-    if (duty_x100 < NTRIP_MIN_DUTY_X100 ||
-        duty_x100 > NTRIP_MAX_DUTY_X100) {
+    if (duty_x100 < NTRIP_MIN_DUTY_X100 || duty_x100 > NTRIP_MAX_DUTY_X100) {
         return true;
     }
 
     return false;
+}
+
+static bool Trip_Is_Asserted(void) {
+    if (Trip_Check_Once()) {
+        if (trip_bad_count < 3U) trip_bad_count++;
+    } else {
+        trip_bad_count = 0U;
+    }
+    return (trip_bad_count >= 3U);
 }
 
 static void Set_Rgb(bool r, bool g, bool b) {
@@ -235,8 +242,6 @@ volatile bool     tc1_last_pin  = false;
 
 static void TC1_Initialize(void) {
     MCLK_REGS->MCLK_APBCMASK |= MCLK_APBCMASK_TC1_Msk;
-
-    // GCLK0 = 24 MHz
     GCLK_REGS->GCLK_PCHCTRL[TC1_GCLK_ID] =
         GCLK_PCHCTRL_CHEN_Msk | GCLK_PCHCTRL_GEN_GCLK0;
     while ((GCLK_REGS->GCLK_PCHCTRL[TC1_GCLK_ID] & GCLK_PCHCTRL_CHEN_Msk) == 0U);
@@ -250,32 +255,14 @@ static void TC1_Initialize(void) {
     ntrip_pwm.last_edge_ms = 0;
     ntrip_pwm.valid_cycle = false;
 
-    // 24 MHz / 8 = 3 MHz timer clock (3.74 kHz -> ~802 ticks/period, 67% -> ~537 ticks high)
+    // Free-running 16-bit counter at 24 MHz / 8 = 3 MHz
     TC1_REGS->COUNT16.TC_CTRLA =
         TC_CTRLA_MODE_COUNT16 |
         TC_CTRLA_PRESCALER_DIV8 |
-        TC_CTRLA_PRESCSYNC_GCLK |
-        TC_CTRLA_CAPTEN0_Msk |
-        TC_CTRLA_CAPTEN1_Msk;
-
-    TC1_REGS->COUNT16.TC_EVCTRL =
-        TC_EVCTRL_TCEI_Msk |
-        TC_EVCTRL_EVACT_PPW;
-
-    while (TC1_REGS->COUNT16.TC_SYNCBUSY);
-
-    TC1_REGS->COUNT16.TC_INTFLAG =
-        TC_INTFLAG_MC0_Msk | TC_INTFLAG_MC1_Msk | TC_INTFLAG_OVF_Msk;
-
-    TC1_REGS->COUNT16.TC_INTENSET =
-        TC_INTENSET_MC0_Msk | TC_INTENSET_MC1_Msk | TC_INTENSET_OVF_Msk;
+        TC_CTRLA_PRESCSYNC_GCLK;
 
     TC1_REGS->COUNT16.TC_CTRLA |= TC_CTRLA_ENABLE_Msk;
     while (TC1_REGS->COUNT16.TC_SYNCBUSY & TC_SYNCBUSY_ENABLE_Msk);
-
-    NVIC_ClearPendingIRQ(TC1_IRQn);
-    NVIC_SetPriority(TC1_IRQn, 1);
-    NVIC_EnableIRQ(TC1_IRQn);
 }
 
 static void TC2_Initialize(void) {
@@ -306,11 +293,50 @@ static void EVSYS_Initialize_nTRIP(void) {
 static void EIC_Initialize(void) {
     MCLK_REGS->MCLK_APBAMASK |= MCLK_APBAMASK_EIC_Msk;
 
-    // 0xC = FILTEN6 (bit 27, 3-sample majority filter @ 4 MHz = 750 ns) | SENSE6 = 0x4 (HIGH level)
+    // Ensure EIC is disabled before modifying enable-protected CONFIG0 / INTENSET
+    EIC_SEC_REGS->EIC_CTRLA &= ~EIC_CTRLA_ENABLE_Msk;
+    while (EIC_SEC_REGS->EIC_SYNCBUSY & EIC_SYNCBUSY_ENABLE_Msk);
+
+    // 0xB = FILTEN6 (3-sample filter) | SENSE6 = 0x3 (BOTH edges)
     EIC_SEC_REGS->EIC_CONFIG0 =
-        (EIC_SEC_REGS->EIC_CONFIG0 & ~(0xFUL << 24)) | (0xCUL << 24);
-    EIC_SEC_REGS->EIC_ASYNCH &= ~(1UL << 6);
-    EIC_SEC_REGS->EIC_EVCTRL |= (1UL << 6);
+        (EIC_SEC_REGS->EIC_CONFIG0 & ~(0xFUL << 24)) | (0xBUL << 24);
+    EIC_SEC_REGS->EIC_INTFLAG = (1UL << 6);
+    EIC_SEC_REGS->EIC_INTENSET = (1UL << 6);
+
+    NVIC_ClearPendingIRQ(EIC_EXTINT_6_IRQn);
+    NVIC_SetPriority(EIC_EXTINT_6_IRQn, 1);
+    NVIC_EnableIRQ(EIC_EXTINT_6_IRQn);
+}
+
+void __attribute__((interrupt())) EIC_EXTINT_6_Handler(void) {
+    EIC_SEC_REGS->EIC_INTFLAG = (1UL << 6);
+
+    TC1_REGS->COUNT16.TC_CTRLBSET = TC_CTRLBSET_CMD_READSYNC;
+    while (TC1_REGS->COUNT16.TC_SYNCBUSY & TC_SYNCBUSY_COUNT_Msk);
+    uint16_t now = (uint16_t)TC1_REGS->COUNT16.TC_COUNT;
+
+    bool pin_high = (PORT_SEC_REGS->GROUP[1].PORT_IN & DRV_nTRIP_PIN) != 0U;
+    ntrip_pwm.last_edge_ms = system_ticks_ms;
+
+    if (pin_high) {
+        if (ntrip_has_prev_rise) {
+            uint16_t dt = (uint16_t)(now - ntrip_pwm.last_rise_cc);
+            // Ignore startup/breakpoint gap (> 2000 ticks = > 666 us)
+            if (dt > 100U && dt < 2000U) {
+                ntrip_pwm.period_ticks = dt;
+                if (ntrip_pwm.high_ticks > 0U && ntrip_pwm.high_ticks < dt) {
+                    ntrip_pwm.valid_cycle = true;
+                }
+            }
+        }
+        ntrip_pwm.last_rise_cc = now;
+        ntrip_has_prev_rise = true;
+    } else if (ntrip_has_prev_rise) {
+        uint16_t dt = (uint16_t)(now - ntrip_pwm.last_rise_cc);
+        if (dt > 50U && dt < 2000U) {
+            ntrip_pwm.high_ticks = dt;
+        }
+    }
 }
 
 void __attribute__((interrupt())) TC1_Handler(void) {
@@ -465,6 +491,7 @@ void Enter_Tripped(void){
 
 // B1: starts OFF, driver disabled, green
 void Enter_Local(void){
+    trip_bad_count = 0U;
     sys_mode = MODE_LOCAL;
 
     Step_Stop();

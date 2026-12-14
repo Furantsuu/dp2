@@ -252,7 +252,6 @@ int main(int argc, char** argv) {
     
     platform_init_early();
     EIC_Initialize();
-    EVSYS_Initialize_nTRIP();
     
     platform_usart_cdc_init();
     
@@ -287,6 +286,12 @@ int main(int argc, char** argv) {
     int last_update_ms = system_ticks_ms;
     bool terminal_active = true;
     ps.tx_flags = 0x0001;
+
+    // Let TC1 capture at least 2 full 3.74 kHz cycles (~0.6 ms) before checking boot state
+    uint32_t boot_wait = system_ticks_ms;
+    while ((system_ticks_ms - boot_wait) < 3U) {
+        asm("nop");
+    }
 
     if (BOOT_LOCAL_IF_OK){
         if (Trip_Is_Asserted()) Enter_Tripped();   // A1
