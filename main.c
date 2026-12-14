@@ -324,7 +324,7 @@ int main(int argc, char** argv) {
                 ps.tx_flags |= 0x0001;
             }
             else if (c == 0x20 && sys_mode == MODE_TRIPPED) {
-                if (!Trip_Is_Asserted()){
+                if (!Trip_Check_Once()){
                     Enter_Local();
                     update_USART_data(&ps);
                 }
@@ -334,7 +334,12 @@ int main(int argc, char** argv) {
                 last_keypress_ms = now_ms;
             }
         }
-
+        
+        if ((sys_mode == MODE_LOCAL || sys_mode == MODE_REMOTE) && Trip_Is_Asserted()) {
+            Enter_Tripped();
+            update_USART_data(&ps);
+        }
+        
         if (terminal_active) {
             if(now_ms - last_update_ms >= 3000) {
                 last_update_ms = now_ms;
@@ -360,10 +365,6 @@ int main(int argc, char** argv) {
         }
 
         // MILESTONE A2: nTRIP is checked on every pass
-        if ((sys_mode == MODE_LOCAL || sys_mode == MODE_REMOTE) && Trip_Is_Asserted()) {
-            Enter_Tripped();
-            update_USART_data(&ps);
-        }
 
         if (sys_mode == MODE_TRIPPED) {
             // MILESTONE A3: 2 Hz blink, commands ignored
