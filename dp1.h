@@ -46,14 +46,9 @@
 
 #define NTRIP_LOSS_MS  20U
 
-volatile uint32_t dbg_edges = 0, dbg_good = 0, dbg_rej = 0, dbg_missed_fall = 0;
+volatile uint32_t dbg_edges = 0, dbg_good = 0, dbg_rej = 0, dbg_missed_fall = 0;    // debug
 volatile uint16_t dbg_bad_dt = 0, dbg_bad_h = 0;
 
-volatile uint8_t  dbg_where = 0;            // set by main: what it is doing
-volatile uint16_t dbg_prev_now = 0;
-volatile uint32_t dbg_stalls = 0;
-volatile uint16_t dbg_max_gap = 0;
-volatile uint8_t  dbg_stall_where = 0;
 
 static volatile bool ntrip_has_prev_rise = false;
 
@@ -309,13 +304,6 @@ void __attribute__((interrupt())) EIC_EXTINT_6_Handler(void) {
     while (TC1_REGS->COUNT16.TC_SYNCBUSY & TC_SYNCBUSY_COUNT_Msk);
     uint16_t now = (uint16_t)TC1_REGS->COUNT16.TC_COUNT;
 
-    uint16_t gap = (uint16_t)(now - dbg_prev_now);
-    dbg_prev_now = now;
-    if (gap > 2000U) {                          // more than 0.67 ms between edge interrupts
-        dbg_stalls++;
-        if (gap > dbg_max_gap) { dbg_max_gap = gap; dbg_stall_where = dbg_where; }
-    }
-
     bool pin_high = (PORT_SEC_REGS->GROUP[1].PORT_IN & DRV_nTRIP_PIN) != 0U;
     ntrip_pwm.last_edge_ms = system_ticks_ms;
 
@@ -520,6 +508,21 @@ void Enter_Local(void){
 
     btn_sw1.press_event = false;
     btn_sw3.press_event = false;
+
+    PORT_SEC_REGS->GROUP[0].PORT_OUTSET = LED_CNANO_PIN;    // A5: continuous outside Tripped
+    Set_Rgb(false, true, false);
+}
+
+void Enter_Remote(void){
+    sys_mode = MODE_REMOTE;
+
+    Step_Stop();
+    PORT_SEC_REGS->GROUP[1].PORT_OUTCLR = DRV_EN_PIN;
+
+    requested_dir = DIR_OFF;
+    active_dir = DIR_OFF;
+    current_rpm = 0.0f;
+    target_rpm = 0.0f;
 
     PORT_SEC_REGS->GROUP[0].PORT_OUTSET = LED_CNANO_PIN;    // A5: continuous outside Tripped
     Set_Rgb(false, true, false);

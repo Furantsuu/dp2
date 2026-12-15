@@ -3,6 +3,7 @@
 #include "platform/init.h"
 #include "platform/usart.h"
 #include <stdio.h>
+#include "platform/platform.h"
 
 static const char banner_top[] =
 "\033[2J\033[1;1H"
@@ -67,6 +68,23 @@ static int prev_trip;
 static int prev_set_spd;
 static int prev_curr_spd;
 static MotorDirection_t prev_curr_dir;
+
+#define IO_EXPANDER1_ADDR 0x25U // LEDs (outputs)
+#define IO_EXPANDER2_ADDR 0x24U // Joystick + SW1..SW3 (inputs, active-low)
+
+#define MCP_REG_IODIR     0x00U
+#define MCP_REG_GPPU      0x06U
+#define MCP_REG_GPIO      0x09U
+#define MCP_REG_OLAT      0x0AU
+
+// Active-low bit masks on Expander 2 (0x24)
+#define EXP2_JOY_LEFT_Msk  (1U << 1) // LOCAL.CCW
+#define EXP2_JOY_RIGHT_Msk (1U << 3) // LOCAL.CW
+#define EXP2_JOY_PUSH_Msk  (1U << 4) // Local <-> Remote toggle
+#define EXP2_SW2_Msk       (1U << 6) // Replaces PB_CNANO
+
+static uint8_t exp2_debounced_state = 0xFFU; // 1 = released, 0 = pressed
+static uint8_t exp2_prev_state      = 0xFFU;
 
 static void prog_loop_do_one_tx(prog_state_t *ps)
 {
@@ -226,7 +244,6 @@ static void prog_loop_do_one_rx(prog_state_t *ps)
 }
 
 static void update_USART_data(prog_state_t *ps){
-    dbg_where = 4;
     ps->system_mode = sys_mode;
     ps->set_motor_direction = requested_dir;
     ps->trip_reason = (sys_mode == MODE_TRIPPED) ? 1 : 0;
@@ -245,6 +262,28 @@ static void update_USART_data(prog_state_t *ps){
     if (is_val_updated) {
         ps->tx_flags |= 0x0002;
     }
+}
+
+static void Expander_Initialize(void) {
+    uint8_t tx_buf[2];
+
+    // Expander 1 (0x25): all outputs, all LEDs OFF (active-high/low per board)
+    tx_buf[0] = MCP_REG_IODIR;
+    tx_buf[1] = 0x00U;
+    SERCOM2_I2C_Write_Polled(IO_EXPANDER1_ADDR, tx_buf, 2);
+
+    tx_buf[0] = MCP_REG_OLAT;
+    tx_buf[1] = 0xFFU;
+    SERCOM2_I2C_Write_Polled(IO_EXPANDER1_ADDR, tx_buf, 2);
+
+    // Expander 2 (0x24): all inputs with internal pull-ups enabled
+    tx_buf[0] = MCP_REG_IODIR;
+    tx_buf[1] = 0xFFU;
+    SERCOM2_I2C_Write_Polled(IO_EXPANDER2_ADDR, tx_buf, 2);
+
+    tx_buf[0] = MCP_REG_GPPU;
+    tx_buf[1] = 0xFFU;
+    SERCOM2_I2C_Write_Polled(IO_EXPANDER2_ADDR, tx_buf, 2);
 }
 
 int main(int argc, char** argv) {
@@ -306,7 +345,6 @@ int main(int argc, char** argv) {
 
 
     while(1){
-        dbg_where = 0;     
         uint32_t now_ms = system_ticks_ms;
 
         if(terminal_active && (now_ms - last_keypress_ms > 15000)) {             // C2
@@ -314,7 +352,6 @@ int main(int argc, char** argv) {
             ps.tx_flags &= ~(0x0001 | 0x0002); // Clear update flags
         }
         
-        dbg_where = 1;
         prog_loop_do_one_rx(&ps);
 
         if (ps.rx_info.len > 0) {
@@ -348,7 +385,6 @@ int main(int argc, char** argv) {
                 last_update_ms = now_ms;
                 update_USART_data(&ps);
             }
-            dbg_where = 2;
 			prog_loop_do_one_tx(&ps);
 		} else {
 			ps.tx_flags &= ~(0x0001 | 0x0002); // Clear update flags
@@ -388,7 +424,6 @@ int main(int argc, char** argv) {
 
             if (now_ms - last_pot_ms >= POT_SAMPLE_MS) {   // B2 / B3
                 last_pot_ms = now_ms;
-                dbg_where = 3;
                 pot_speed_rpm = Process_Potentiometer_Speed(ADC_Read_Potentiometer());
             }
 
