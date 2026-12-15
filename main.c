@@ -109,7 +109,7 @@ static void prog_loop_do_one_tx(prog_state_t *ps)
 		ps->tx_buf_len = snprintf(
             ps->tx_buf, sizeof(ps->tx_buf),
             "%s"
-            "Mode: %-7s | SetDir: %-3s | Trip: %-8s | SetSpd: %3d%% | RampSpd: %4d%% | ActDir: %-3s\r\n",
+            "Mode: %-7s | SetDir: %-3s | Trip: %-8s | SetSpd: %3d%% | CurrSpd: %4d%% | ActDir: %-3s\r\n",
             banner_top,
             mode_str(ps->system_mode),
             dir_str(ps->set_motor_direction),
@@ -224,15 +224,20 @@ static void prog_loop_do_one_rx(prog_state_t *ps)
                 if (sys_mode == MODE_REMOTE) { // D3.3, D4, D5
                     if (c == ' ') {
                         requested_dir = DIR_OFF;
+                        remote_speed_pct = 0;
+                        remote_speed_rpm = 0.0f;
                     } else if (c == '\033' && ps->rx_info.len >= 3 && ps->rx_info.buf[1] == '[') {
                         char dir = ps->rx_info.buf[2];
-                        if (dir == 'A') {        // UP arrow: +10%, no wrap-around
-                            remote_speed_pct = (remote_speed_pct <= 90) ? (remote_speed_pct + 10) : 100;
-                            remote_speed_rpm = ((float)remote_speed_pct / 100.0f) * (float)MAX_SPEED_RPM;
-                        } else if (dir == 'B') { // DOWN arrow: -10%, no wrap-around
-                            remote_speed_pct = (remote_speed_pct >= 10) ? (remote_speed_pct - 10) : 0;
-                            remote_speed_rpm = ((float)remote_speed_pct / 100.0f) * (float)MAX_SPEED_RPM;
-                        } else if (dir == 'C') { // RIGHT arrow: CW
+                        if (requested_dir != DIR_OFF){
+                            if (dir == 'A') {        // UP arrow: +10%, no wrap-around
+                                remote_speed_pct = (remote_speed_pct <= 90) ? (remote_speed_pct + 10) : 100;
+                                remote_speed_rpm = ((float)remote_speed_pct / 100.0f) * (float)MAX_SPEED_RPM;
+                            } else if (dir == 'B') { // DOWN arrow: -10%, no wrap-around
+                                remote_speed_pct = (remote_speed_pct >= 10) ? (remote_speed_pct - 10) : 0;
+                                remote_speed_rpm = ((float)remote_speed_pct / 100.0f) * (float)MAX_SPEED_RPM;
+                            }
+                        }
+                        if (dir == 'C') { // RIGHT arrow: CW
                             requested_dir = DIR_CW;
                         } else if (dir == 'D') { // LEFT arrow: CCW
                             requested_dir = DIR_CCW;
@@ -453,20 +458,18 @@ int main(int argc, char** argv) {
         else if (sys_mode == MODE_LOCAL) { // MILESTONE A5: MODE_LOCAL
             bool joy_ccw = (exp2_debounced_state & EXP2_JOY_LEFT_Msk) == 0U;
             bool joy_cw  = (exp2_debounced_state & EXP2_JOY_RIGHT_Msk) == 0U;
-            bool sw2_pressed = ((exp2_prev_state & EXP2_SW2_Msk) != 0U) && ((exp2_debounced_state & EXP2_SW2_Msk) == 0U);
-    
+            bool sw2_pressed = ((exp2_prev_state & EXP2_SW2_Msk) != 0U) &&
+                            ((exp2_debounced_state & EXP2_SW2_Msk) == 0U);
+
             if (sw2_pressed) {
                 exp2_prev_state &= ~EXP2_SW2_Msk;
                 requested_dir = DIR_OFF;
+            } else if (joy_ccw && !joy_cw) {
+                requested_dir = DIR_CCW;
+            } else if (joy_cw && !joy_ccw) {
+                requested_dir = DIR_CW;
             }
-            if (requested_dir == DIR_OFF) {
-                if (joy_ccw && !joy_cw) {
-                    requested_dir = DIR_CCW;
-                } else if (joy_cw && !joy_ccw) {
-                    requested_dir = DIR_CW;
-                }
-            }
-
+            update_USART_data(&ps);
             if (now_ms - last_pot_ms >= POT_SAMPLE_MS) {   // B2 / B3
                 last_pot_ms = now_ms;
                 pot_speed_rpm = Process_Potentiometer_Speed(ADC_Read_Potentiometer());
@@ -482,15 +485,21 @@ int main(int argc, char** argv) {
                 Enter_Remote();
                 update_USART_data(&ps);
             }
-            if (requested_dir != DIR_OFF) {
-                Process_Speed_Ramp(now_ms);
-            }
+            Process_Speed_Ramp(now_ms);
             Update_Indicators();
             update_USART_data(&ps);
         }
         else if (sys_mode == MODE_REMOTE) { // C3: MODE_REMOTE
             Process_Speed_Ramp(now_ms);
             Update_Indicators();
+
+            bool joy_push = ((exp2_prev_state & EXP2_JOY_PUSH_Msk) != 0U) &&
+                            ((exp2_debounced_state & EXP2_JOY_PUSH_Msk) == 0U);
+            if (joy_push && !Trip_Is_Asserted() && active_dir == DIR_OFF) {
+                exp2_prev_state &= ~EXP2_JOY_PUSH_Msk;
+                Enter_Local();
+                update_USART_data(&ps);
+            }
             update_USART_data(&ps);
         }
 
