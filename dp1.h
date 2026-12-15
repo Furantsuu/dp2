@@ -78,6 +78,8 @@ volatile SystemMode_t sys_mode = MODE_TRIPPED;
 volatile float target_rpm = 0.0f;
 volatile float current_rpm = 0.0f;
 volatile float pot_speed_rpm = 0.0f;
+static int   remote_speed_pct = 0;     // 0..100 % (Milestone D5)
+static float remote_speed_rpm = 0.0f;  // Scaled to 0..MAX_SPEED_RPM
 
 volatile uint32_t system_ticks_ms = 0;
 volatile uint32_t trip_start_ms = 0;   // blink phase reference, so every trip starts with the LED lit
@@ -557,11 +559,13 @@ void Process_Speed_Ramp(uint32_t now_ms) { // B2 / B4
     }
     last_ramp_time = now_ms;
 
-    // Only run at pot speed when the applied direction is the requested one; otherwise decelerate to 0 first
+    float active_setpoint_rpm = (sys_mode == MODE_REMOTE) ? remote_speed_rpm : pot_speed_rpm;
+
+    // Only run at setpoint speed when applied direction matches requested; otherwise decelerate to 0 first
     if (requested_dir == DIR_OFF || requested_dir != active_dir) {
         target_rpm = 0.0f;
     } else {
-        target_rpm = pot_speed_rpm;
+        target_rpm = active_setpoint_rpm;
         if (target_rpm > MAX_SPEED_RPM) target_rpm = MAX_SPEED_RPM;
     }
 

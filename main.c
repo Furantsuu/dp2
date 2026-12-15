@@ -13,7 +13,7 @@ static const char banner_top[] =
 "| Machine Problem 2                                              |\r\n"
 "|                                                                |\r\n"
 "| Author:  Franz Elienai S. Briones                              |\r\n"
-"| Date:    18 December 2026                                      |\r\n"
+"| Date:    17 December 2026                                      |\r\n"
 "+----------------------------------------------------------------+\r\n";
 
 // Program state data
@@ -82,6 +82,9 @@ static SystemMode_t last_mode = (SystemMode_t)0xFF;
 #define EXP2_JOY_RIGHT_Msk (1U << 3) // LOCAL.CW
 #define EXP2_JOY_PUSH_Msk  (1U << 4) // Local <-> Remote toggle
 #define EXP2_SW2_Msk       (1U << 6) // Replaces PB_CNANO
+
+
+bool terminal_active = true;
 
 static uint8_t exp2_debounced_state = 0xFFU; // 1 = released, 0 = pressed
 static uint8_t exp2_prev_state      = 0xFFU;
@@ -161,14 +164,14 @@ static void prog_loop_do_one_tx(prog_state_t *ps)
         if (!prev_valid || ps->curr_speed != prev_curr_spd) {
             ps->tx_buf_len += (unsigned int)snprintf(
                 ps->tx_buf + ps->tx_buf_len, sizeof(ps->tx_buf) - ps->tx_buf_len,
-                "\033[10;70H%4d", ps->curr_speed
+                "\033[10;72H%4d", ps->curr_speed
             );
             prev_curr_spd = ps->curr_speed;
         }
         if (!prev_valid || ps->curr_motor_direction != prev_curr_dir) {
             ps->tx_buf_len += (unsigned int)snprintf(
                 ps->tx_buf + ps->tx_buf_len, sizeof(ps->tx_buf) - ps->tx_buf_len,
-                "\033[10;84H%-3s", dir_str(ps->curr_motor_direction)
+                "\033[10;87H%-3s", dir_str(ps->curr_motor_direction)
             );
             prev_curr_dir = ps->curr_motor_direction;
         }
@@ -215,24 +218,29 @@ static void prog_loop_do_one_rx(prog_state_t *ps)
 			}
 
             else if (c == '\033' && ps->rx_info.len >= 3) {
-				if (ps->rx_info.buf[1] == '[') {
-					char dir = ps->rx_info.buf[2];
-					if (dir == 'A') { // UP arrow                       // D5
-                        if (ps->set_speed < 100) ps->set_speed += 10;
-                        ps->tx_flags |= 0x0002;
-					} else if (dir == 'B') { // DOWN arrow
-                        if (ps->set_speed > 0) ps->set_speed -= 10;
-                        ps->tx_flags |= 0x0002;
-					} else if (dir == 'C') { // RIGHT arrow
-                        if (ps->set_motor_direction == DIR_OFF) ps->set_motor_direction = DIR_CW;
-                        else if (ps->set_motor_direction == DIR_CCW) ps->set_motor_direction = DIR_OFF;
-                        ps->tx_flags |= 0x0002;
-                    } else if (dir == 'D') { // LEFT arrow
-                        if (ps->set_motor_direction == DIR_OFF) ps->set_motor_direction = DIR_CCW;
-                        else if (ps->set_motor_direction == DIR_CW) ps->set_motor_direction = DIR_OFF;
-                        ps->tx_flags |= 0x0002;
+				if (c == 0x05) { // Ctrl+E works in any mode, even when terminal was absent (C1 / C2 / D3.2)
+                    terminal_active = true;
+                    ps->tx_flags |= 0x0001;
+                } else if (terminal_active && sys_mode == MODE_REMOTE) { // D3.3, D4, D5
+                    if (c == ' ') {
+                        requested_dir = DIR_OFF;
+                    } else if (c == '\033' && ps->rx_info.len >= 3 && ps->rx_info.buf[1] == '[') {
+                        char dir = ps->rx_info.buf[2];
+                        if (dir == 'A') {
+                            if (remote_speed_pct <= 90) remote_speed_pct += 10;
+                            else remote_speed_pct = 100;
+                            remote_speed_rpm = ((float)remote_speed_pct / 100.0f) * MAX_SPEED_RPM;
+                        } else if (dir == 'B') {
+                            if (remote_speed_pct >= 10) remote_speed_pct -= 10;
+                            else remote_speed_pct = 0;
+                            remote_speed_rpm = ((float)remote_speed_pct / 100.0f) * MAX_SPEED_RPM;
+                        } else if (dir == 'C') {
+                            requested_dir = DIR_CW;
+                        } else if (dir == 'D') {
+                            requested_dir = DIR_CCW;
+                        }
                     }
-				}
+                }
 			}
 		}
 
@@ -244,11 +252,12 @@ static void prog_loop_do_one_rx(prog_state_t *ps)
 }
 
 static void update_USART_data(prog_state_t *ps){
+    float configured_rpm = (sys_mode == MODE_REMOTE) ? remote_speed_rpm : pot_speed_rpm;
+    ps->set_speed  = (int)(configured_rpm + 0.5f);
+    ps->curr_speed = (int)(current_rpm + 0.5f);
     ps->system_mode = sys_mode;
     ps->set_motor_direction = requested_dir;
     ps->trip_reason = (sys_mode == MODE_TRIPPED) ? 1 : 0;
-    ps->set_speed = target_rpm;
-    ps->curr_speed = current_rpm;
     ps->curr_motor_direction = active_dir;
 
     if (sys_mode != last_mode) {
@@ -361,7 +370,6 @@ int main(int argc, char** argv) {
 
     int last_keypress_ms = system_ticks_ms;
     int last_update_ms = system_ticks_ms;
-    bool terminal_active = true;
     ps.tx_flags = 0x0001;
 
     // Let TC1 capture at least 2 full 3.74 kHz cycles (~0.6 ms) before checking boot state
@@ -400,7 +408,7 @@ int main(int argc, char** argv) {
                 terminal_active = true;
                 ps.tx_flags |= 0x0001;
             }
-            else if (c == 0x20 && sys_mode == MODE_TRIPPED) {   // spacebar remote
+            else if (c == 0x20 && sys_mode == MODE_LOCAL) {   // spacebar remote
                 if (!Trip_Is_Asserted()){
                     Enter_Remote();
                     update_USART_data(&ps);
@@ -454,10 +462,13 @@ int main(int argc, char** argv) {
             if (sw2_pressed) {
                 exp2_prev_state &= ~EXP2_SW2_Msk;
                 requested_dir = DIR_OFF;
-            } else if (joy_cw && !joy_ccw) {
-                requested_dir = DIR_CW;
-            } else if (joy_ccw && !joy_cw) {
-                requested_dir = DIR_CCW;
+            }
+            if (requested_dir == DIR_OFF) {
+                if (joy_ccw && !joy_cw) {
+                    requested_dir = DIR_CCW;
+                } else if (joy_cw && !joy_ccw) {
+                    requested_dir = DIR_CW;
+                }
             }
 
             if (now_ms - last_pot_ms >= POT_SAMPLE_MS) {   // B2 / B3
@@ -472,12 +483,14 @@ int main(int argc, char** argv) {
                 Enter_Remote();
                 update_USART_data(&ps);
             }
-
-            Process_Speed_Ramp(now_ms);
+            if (requested_dir != DIR_OFF) {
+                Process_Speed_Ramp(now_ms);
+            }
             Update_Indicators();
             update_USART_data(&ps);
         }
         else if (sys_mode == MODE_REMOTE) { // C3: MODE_REMOTE
+            Process_Speed_Ramp(now_ms);
             Update_Indicators();
             update_USART_data(&ps);
         }
