@@ -106,17 +106,17 @@ static void prog_loop_do_one_tx(prog_state_t *ps)
 		ps->tx_flags &= ~0x0001;
 
 		ps->tx_buf_len = snprintf(
-			ps->tx_buf, sizeof(ps->tx_buf),
+            ps->tx_buf, sizeof(ps->tx_buf),
             "%s"
-            "Mode: %-7s | SetDir: %-3s | Trip: %-8s | SetSpd: %4d | RampSpd: %4d | ActDir: %-3s\r\n",
-			banner_top,
+            "Mode: %-7s | SetDir: %-3s | Trip: %-8s | SetSpd: %3d%% | RampSpd: %4d%% | ActDir: %-3s\r\n",
+            banner_top,
             mode_str(ps->system_mode),
             dir_str(ps->set_motor_direction),
             trip_str(ps->trip_reason),
             ps->set_speed,
             ps->curr_speed,
             dir_str(ps->curr_motor_direction)
-		);
+        );
 
 		prev_mode = ps->system_mode;
         prev_set_dir = ps->set_motor_direction;
@@ -157,21 +157,21 @@ static void prog_loop_do_one_tx(prog_state_t *ps)
         if (!prev_valid || ps->set_speed != prev_set_spd) {
             ps->tx_buf_len += (unsigned int)snprintf(
                 ps->tx_buf + ps->tx_buf_len, sizeof(ps->tx_buf) - ps->tx_buf_len,
-                "\033[10;56H%4d", ps->set_speed
+                "\033[10;56H%3d%%", ps->set_speed
             );
             prev_set_spd = ps->set_speed;
         }
         if (!prev_valid || ps->curr_speed != prev_curr_spd) {
             ps->tx_buf_len += (unsigned int)snprintf(
                 ps->tx_buf + ps->tx_buf_len, sizeof(ps->tx_buf) - ps->tx_buf_len,
-                "\033[10;72H%4d", ps->curr_speed
+                "\033[10;72H%4d%%", ps->curr_speed
             );
             prev_curr_spd = ps->curr_speed;
         }
         if (!prev_valid || ps->curr_motor_direction != prev_curr_dir) {
             ps->tx_buf_len += (unsigned int)snprintf(
                 ps->tx_buf + ps->tx_buf_len, sizeof(ps->tx_buf) - ps->tx_buf_len,
-                "\033[10;87H%-3s", dir_str(ps->curr_motor_direction)
+                "\033[10;88H%-3s", dir_str(ps->curr_motor_direction)
             );
             prev_curr_dir = ps->curr_motor_direction;
         }
@@ -251,14 +251,30 @@ static void prog_loop_do_one_rx(prog_state_t *ps)
 	}
 }
 
-static void update_USART_data(prog_state_t *ps){
-    float configured_rpm = (sys_mode == MODE_REMOTE) ? remote_speed_rpm : pot_speed_rpm;
-    ps->set_speed  = (int)(configured_rpm + 0.5f);
-    ps->curr_speed = (int)(current_rpm + 0.5f);
-    ps->system_mode = sys_mode;
-    ps->set_motor_direction = requested_dir;
-    ps->trip_reason = (sys_mode == MODE_TRIPPED) ? 1 : 0;
+static void update_USART_data(prog_state_t *ps) {
+    ps->system_mode          = sys_mode;
+    ps->set_motor_direction  = requested_dir;
+    ps->trip_reason          = (sys_mode == MODE_TRIPPED) ? 1 : 0;
     ps->curr_motor_direction = active_dir;
+
+    int set_pct;
+    if (sys_mode == MODE_REMOTE) {
+        set_pct = remote_speed_pct;
+    } else {
+        set_pct = (int)(((pot_speed_rpm * 100.0f) / (float)MAX_SPEED_RPM) + 0.5f);
+    }
+    if (set_pct < 0)   set_pct = 0;
+    if (set_pct > 100) set_pct = 100;
+    ps->set_speed = set_pct;
+
+    // -100% for CW, +100% for CCW
+    int ramp_pct = (int)(((current_rpm * 100.0f) / (float)MAX_SPEED_RPM) + 0.5f);
+    if (ramp_pct < 0)   ramp_pct = 0;
+    if (ramp_pct > 100) ramp_pct = 100;
+    if (active_dir == DIR_CW && ramp_pct > 0) {
+        ramp_pct = -ramp_pct;
+    }
+    ps->curr_speed = ramp_pct;
 
     if (sys_mode != last_mode) {
         last_mode = sys_mode;
