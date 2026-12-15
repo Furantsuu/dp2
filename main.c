@@ -84,7 +84,8 @@ static SystemMode_t last_mode = (SystemMode_t)0xFF;
 #define EXP2_SW2_Msk       (1U << 6) // Replaces PB_CNANO
 
 
-bool terminal_active = true;
+static bool terminal_active = true;
+static uint32_t last_keypress_ms = 0;
 
 static uint8_t exp2_debounced_state = 0xFFU; // 1 = released, 0 = pressed
 static uint8_t exp2_prev_state      = 0xFFU;
@@ -214,34 +215,31 @@ static void prog_loop_do_one_rx(prog_state_t *ps)
 
 			// Refresh: <Ctrl>+E
 			if (c == 0x05) {
-				ps->tx_flags |= 0x0001;
-			}
+                last_keypress_ms = system_ticks_ms;
+                terminal_active = true;
+                ps->tx_flags |= 0x0001;
+            } else if (terminal_active) {
+                last_keypress_ms = system_ticks_ms;
 
-            else if (c == '\033' && ps->rx_info.len >= 3) {
-				if (c == 0x05) { // Ctrl+E works in any mode, even when terminal was absent (C1 / C2 / D3.2)
-                    terminal_active = true;
-                    ps->tx_flags |= 0x0001;
-                } else if (terminal_active && sys_mode == MODE_REMOTE) { // D3.3, D4, D5
+                if (sys_mode == MODE_REMOTE) { // D3.3, D4, D5
                     if (c == ' ') {
                         requested_dir = DIR_OFF;
                     } else if (c == '\033' && ps->rx_info.len >= 3 && ps->rx_info.buf[1] == '[') {
                         char dir = ps->rx_info.buf[2];
-                        if (dir == 'A') {
-                            if (remote_speed_pct <= 90) remote_speed_pct += 10;
-                            else remote_speed_pct = 100;
-                            remote_speed_rpm = ((float)remote_speed_pct / 100.0f) * MAX_SPEED_RPM;
-                        } else if (dir == 'B') {
-                            if (remote_speed_pct >= 10) remote_speed_pct -= 10;
-                            else remote_speed_pct = 0;
-                            remote_speed_rpm = ((float)remote_speed_pct / 100.0f) * MAX_SPEED_RPM;
-                        } else if (dir == 'C') {
+                        if (dir == 'A') {        // UP arrow: +10%, no wrap-around
+                            remote_speed_pct = (remote_speed_pct <= 90) ? (remote_speed_pct + 10) : 100;
+                            remote_speed_rpm = ((float)remote_speed_pct / 100.0f) * (float)MAX_SPEED_RPM;
+                        } else if (dir == 'B') { // DOWN arrow: -10%, no wrap-around
+                            remote_speed_pct = (remote_speed_pct >= 10) ? (remote_speed_pct - 10) : 0;
+                            remote_speed_rpm = ((float)remote_speed_pct / 100.0f) * (float)MAX_SPEED_RPM;
+                        } else if (dir == 'C') { // RIGHT arrow: CW
                             requested_dir = DIR_CW;
-                        } else if (dir == 'D') {
+                        } else if (dir == 'D') { // LEFT arrow: CCW
                             requested_dir = DIR_CCW;
                         }
                     }
                 }
-			}
+            }
 		}
 
 		ps->state_id = 0;
@@ -258,7 +256,10 @@ static void update_USART_data(prog_state_t *ps) {
     ps->curr_motor_direction = active_dir;
 
     int set_pct;
-    if (sys_mode == MODE_REMOTE) {
+    if (sys_mode == MODE_TRIPPED){
+        set_pct = 0;
+    }
+    else if (sys_mode == MODE_REMOTE) {
         set_pct = remote_speed_pct;
     } else {
         set_pct = (int)(((pot_speed_rpm * 100.0f) / (float)MAX_SPEED_RPM) + 0.5f);
@@ -384,7 +385,7 @@ int main(int argc, char** argv) {
     
     memset(&ps, 0, sizeof(ps));
 
-    int last_keypress_ms = system_ticks_ms;
+    last_keypress_ms = system_ticks_ms;
     int last_update_ms = system_ticks_ms;
     ps.tx_flags = 0x0001;
 
@@ -414,27 +415,6 @@ int main(int argc, char** argv) {
         
         prog_loop_do_one_rx(&ps);
         Expander_Poll_Debounced();
-
-        if (ps.rx_info.len > 0) {
-            char c = ps.rx_info.buf[0];
-            ps.rx_info.len = 0;
-
-            if (c == 0x05) { // <Ctrl>+E
-                last_keypress_ms = now_ms;
-                terminal_active = true;
-                ps.tx_flags |= 0x0001;
-            }
-            else if (c == 0x20 && sys_mode == MODE_LOCAL) {   // spacebar remote
-                if (!Trip_Is_Asserted()){
-                    Enter_Remote();
-                    update_USART_data(&ps);
-                }
-                ps.tx_flags |= 0x0002;
-            }
-            else if (terminal_active) {
-                last_keypress_ms = now_ms;
-            }
-        }
         
         if ((sys_mode == MODE_LOCAL || sys_mode == MODE_REMOTE) && Trip_Is_Asserted()) {
             Enter_Tripped();
@@ -490,6 +470,9 @@ int main(int argc, char** argv) {
             if (now_ms - last_pot_ms >= POT_SAMPLE_MS) {   // B2 / B3
                 last_pot_ms = now_ms;
                 pot_speed_rpm = Process_Potentiometer_Speed(ADC_Read_Potentiometer());
+            }
+            if (requested_dir == DIR_OFF) {
+                pot_speed_rpm = 0.0f; 
             }
 
             bool joy_push = ((exp2_prev_state & EXP2_JOY_PUSH_Msk) != 0U) &&
