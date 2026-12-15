@@ -79,17 +79,35 @@ void SERCOM2_I2C_Initialize(void)
 uint16_t SERCOM2_I2C_Write_Polled(uint8_t addr, uint8_t *buf, uint16_t len) {
     uint8_t flags = 0;
     uint16_t pos = 0;
-    uint32_t temp = 0;
-    
-    // Step 0: Wait for the bus to become idle
-    while ((SERCOM2_REGS->I2CM.SERCOM_STATUS & SERCOM_I2CM_STATUS_BUSSTATE_Msk) != SERCOM_I2CM_STATUS_BUSSTATE(0x01UL)) {
-        // Wait for IDLE state
+    uint32_t timeout = I2C_TIMEOUT_CYCLES;
+
+    // Step 0: Wait for IDLE with timeout
+    while (((SERCOM2_REGS->I2CM.SERCOM_STATUS & SERCOM_I2CM_STATUS_BUSSTATE_Msk) >> SERCOM_I2CM_STATUS_BUSSTATE_Pos) != 0x1) {
+        if (--timeout == 0U) {
+            SERCOM2_I2C_Abort();
+            return 0;
+        }
     }
 
     // Step 1: Initialize transfer by writing to ADDR (7-bit address shifted left, R/W bit = 0 for write)
     SERCOM2_REGS->I2CM.SERCOM_ADDR = (addr << 1) | 0x0;
 
-    // Step 2 & 3: Write data bytes and wait for ACKs
+    // Step 2: Wait for MB or ERROR with timeout
+    timeout = I2C_TIMEOUT_CYCLES;
+    while (!(SERCOM2_REGS->I2CM.SERCOM_INTFLAG & (SERCOM_I2CM_INTFLAG_MB_Msk | SERCOM_I2CM_INTFLAG_ERROR_Msk))) {
+        if (--timeout == 0U) {
+            SERCOM2_I2C_Abort();
+            return 0;
+        }
+    }
+
+    if ((SERCOM2_REGS->I2CM.SERCOM_INTFLAG & SERCOM_I2CM_INTFLAG_ERROR_Msk) ||
+        (SERCOM2_REGS->I2CM.SERCOM_STATUS & SERCOM_I2CM_STATUS_RXNACK_Msk)) {
+        SERCOM2_I2C_Abort();
+        return 0;
+    }
+
+    // Step 3: Write data bytes
     for (pos = 0; pos < len; pos++) {
         // Wait for MB (Master on Bus) flag to be set
         while ((SERCOM2_REGS->I2CM.SERCOM_INTFLAG & SERCOM_I2CM_INTFLAG_MB_Msk) == 0) {
