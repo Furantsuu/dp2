@@ -1,5 +1,4 @@
 #include "dp1.h"
-
 #include "platform/init.h"
 #include "platform/usart.h"
 #include <stdio.h>
@@ -68,6 +67,7 @@ static int prev_trip;
 static int prev_set_spd;
 static int prev_curr_spd;
 static MotorDirection_t prev_curr_dir;
+static SystemMode_t last_mode = (SystemMode_t)0xFF;
 
 #define IO_EXPANDER1_ADDR 0x25U // LEDs (outputs)
 #define IO_EXPANDER2_ADDR 0x24U // Joystick + SW1..SW3 (inputs, active-low)
@@ -251,6 +251,11 @@ static void update_USART_data(prog_state_t *ps){
     ps->curr_speed = current_rpm;
     ps->curr_motor_direction = active_dir;
 
+    if (sys_mode != last_mode) {
+        last_mode = sys_mode;
+        ps->tx_flags |= 0x0002;
+    }
+
     bool is_val_updated =
         (ps->set_motor_direction != prev_set_dir) ||
         (ps->system_mode != prev_mode) ||
@@ -264,26 +269,58 @@ static void update_USART_data(prog_state_t *ps){
     }
 }
 
+static void i2c_init_delay(void) {
+    for (volatile uint32_t d = 0; d < 25000U; d++) {
+        asm("nop");
+    }
+}
+
 static void Expander_Initialize(void) {
     uint8_t tx_buf[2];
 
-    // Expander 1 (0x25): all outputs, all LEDs OFF (active-high/low per board)
+    // Expander 1 (0x25): all outputs, all LEDs OFF
     tx_buf[0] = MCP_REG_IODIR;
     tx_buf[1] = 0x00U;
     SERCOM2_I2C_Write_Polled(IO_EXPANDER1_ADDR, tx_buf, 2);
+    i2c_init_delay();
 
     tx_buf[0] = MCP_REG_OLAT;
     tx_buf[1] = 0xFFU;
     SERCOM2_I2C_Write_Polled(IO_EXPANDER1_ADDR, tx_buf, 2);
+    i2c_init_delay();
 
-    // Expander 2 (0x24): all inputs with internal pull-ups enabled
-    tx_buf[0] = MCP_REG_IODIR;
-    tx_buf[1] = 0xFFU;
-    SERCOM2_I2C_Write_Polled(IO_EXPANDER2_ADDR, tx_buf, 2);
+    // Expander 2 (0x24): single sequential write for regs 0x00..0x06
+    // IODIR=0xFF, IPOL=0x00, GPINTEN=0x00, DEFVAL=0x00, INTCON=0x00, IOCON=0x00, GPPU=0xFF
+    uint8_t exp2_cfg[8] = {
+        MCP_REG_IODIR, 0xFFU, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0xFFU
+    };
+    SERCOM2_I2C_Write_Polled(IO_EXPANDER2_ADDR, exp2_cfg, sizeof(exp2_cfg));
+    i2c_init_delay();
+}
+static void Expander_Poll_Debounced(void) {
+    static uint32_t last_poll_ms = 0U;
+    static uint8_t prev_raw = 0xFFU;
 
-    tx_buf[0] = MCP_REG_GPPU;
-    tx_buf[1] = 0xFFU;
-    SERCOM2_I2C_Write_Polled(IO_EXPANDER2_ADDR, tx_buf, 2);
+    if ((system_ticks_ms - last_poll_ms) < 5U) {
+        return;
+    }
+    last_poll_ms = system_ticks_ms;
+
+    uint8_t reg = MCP_REG_GPIO;
+    uint8_t raw = 0xFFU;
+    if (SERCOM2_I2C_Write_Polled(IO_EXPANDER2_ADDR, &reg, 1) == 1U) {
+        // Give ESP32 FreeRTOS slave task ~150 us to arm TX FIFO after pointer write
+        for (volatile uint16_t d = 0; d < 400U; d++) {
+            asm("nop");
+        }
+        if (SERCOM2_I2C_Read_Polled(IO_EXPANDER2_ADDR, &raw, 1) == 1U) {
+            if (raw == prev_raw) {
+                exp2_prev_state      = exp2_debounced_state;
+                exp2_debounced_state = raw;
+            }
+            prev_raw = raw;
+        }
+    }
 }
 
 int main(int argc, char** argv) {
@@ -292,12 +329,12 @@ int main(int argc, char** argv) {
     
     platform_init_early();
     EIC_Initialize();
-    
     platform_usart_cdc_init();
-    
     platform_init_late();
-
+    
     GPIO_init();
+    SERCOM2_I2C_Initialize();
+    Expander_Initialize();
     TC0_Initialize();
     TC1_Initialize();
     TC2_Initialize();
@@ -342,8 +379,7 @@ int main(int argc, char** argv) {
         Enter_Tripped();                           // A1
         update_USART_data(&ps);
     }
-
-
+    
     while(1){
         uint32_t now_ms = system_ticks_ms;
 
@@ -353,6 +389,7 @@ int main(int argc, char** argv) {
         }
         
         prog_loop_do_one_rx(&ps);
+        Expander_Poll_Debounced();
 
         if (ps.rx_info.len > 0) {
             char c = ps.rx_info.buf[0];
@@ -363,9 +400,9 @@ int main(int argc, char** argv) {
                 terminal_active = true;
                 ps.tx_flags |= 0x0001;
             }
-            else if (c == 0x20 && sys_mode == MODE_TRIPPED) {
-                if (!Trip_Check_Once()){
-                    Enter_Local();
+            else if (c == 0x20 && sys_mode == MODE_TRIPPED) {   // spacebar remote
+                if (!Trip_Is_Asserted()){
+                    Enter_Remote();
                     update_USART_data(&ps);
                 }
                 ps.tx_flags |= 0x0002;
@@ -379,30 +416,11 @@ int main(int argc, char** argv) {
             Enter_Tripped();
             update_USART_data(&ps);
         }
-        
-        if (terminal_active) {
-            if(now_ms - last_update_ms >= 3000) {
-                last_update_ms = now_ms;
-                update_USART_data(&ps);
-            }
-			prog_loop_do_one_tx(&ps);
-		} else {
-			ps.tx_flags &= ~(0x0001 | 0x0002); // Clear update flags
-			(void)platform_usart_cdc_tx_busy();
-		}
 
         evt = platform_evt_get();
 		if ((evt & PLATFORM_EVT_PB_PRESS) != 0) {
 			ps.tx_flags |= 0x0001;
 		}
-
-        Button_Update(&btn_pb,  (PORT_SEC_REGS->GROUP[0].PORT_IN & PIN_PB_CNANO) == 0, now_ms);
-        Button_Update(&btn_sw1, (PORT_SEC_REGS->GROUP[0].PORT_IN & PIN_SW1) == 0, now_ms);
-        Button_Update(&btn_sw3, (PORT_SEC_REGS->GROUP[0].PORT_IN & PIN_SW3) == 0, now_ms);
-
-        if (btn_pb.press_event || btn_sw1.press_event || btn_sw3.press_event) {
-            update_USART_data(&ps);
-        }
 
         // MILESTONE A2: nTRIP is checked on every pass
 
@@ -416,15 +434,43 @@ int main(int argc, char** argv) {
             btn_sw1.press_event = false;
             btn_sw3.press_event = false;
             btn_pb.press_event = false;
-
+            bool sw2_pressed = ((exp2_prev_state & EXP2_SW2_Msk) != 0U) && ((exp2_debounced_state & EXP2_SW2_Msk) == 0U);
+    
             // MILESTONE A4: leave Tripped only on a fresh press while nTRIP is clear
+            if (sw2_pressed) {
+                exp2_prev_state &= ~EXP2_SW2_Msk; // Consume edge immediately
+            }
+
+            if (sw2_pressed && !Trip_Is_Asserted()) {
+                Enter_Local();
+                update_USART_data(&ps);
+            }
         }
         else if (sys_mode == MODE_LOCAL) { // MILESTONE A5: MODE_LOCAL
-            Process_B1_Interlock();
+            bool joy_ccw = (exp2_debounced_state & EXP2_JOY_LEFT_Msk) == 0U;
+            bool joy_cw  = (exp2_debounced_state & EXP2_JOY_RIGHT_Msk) == 0U;
+            bool sw2_pressed = ((exp2_prev_state & EXP2_SW2_Msk) != 0U) && ((exp2_debounced_state & EXP2_SW2_Msk) == 0U);
+    
+            if (sw2_pressed) {
+                exp2_prev_state &= ~EXP2_SW2_Msk;
+                requested_dir = DIR_OFF;
+            } else if (joy_cw && !joy_ccw) {
+                requested_dir = DIR_CW;
+            } else if (joy_ccw && !joy_cw) {
+                requested_dir = DIR_CCW;
+            }
 
             if (now_ms - last_pot_ms >= POT_SAMPLE_MS) {   // B2 / B3
                 last_pot_ms = now_ms;
                 pot_speed_rpm = Process_Potentiometer_Speed(ADC_Read_Potentiometer());
+            }
+
+            bool joy_push = ((exp2_prev_state & EXP2_JOY_PUSH_Msk) != 0U) &&
+                            ((exp2_debounced_state & EXP2_JOY_PUSH_Msk) == 0U);
+            if (joy_push && !Trip_Is_Asserted() && active_dir == DIR_OFF) {
+                exp2_prev_state &= ~EXP2_JOY_PUSH_Msk;
+                Enter_Remote();
+                update_USART_data(&ps);
             }
 
             Process_Speed_Ramp(now_ms);
@@ -435,6 +481,17 @@ int main(int argc, char** argv) {
             Update_Indicators();
             update_USART_data(&ps);
         }
+
+        if (terminal_active) {
+            if(now_ms - last_update_ms >= 3000) {
+                last_update_ms = now_ms;
+                update_USART_data(&ps);
+            }
+			prog_loop_do_one_tx(&ps);
+		} else {
+			ps.tx_flags &= ~(0x0001 | 0x0002); // Clear update flags
+			(void)platform_usart_cdc_tx_busy();
+		}
     }
     return 1;
 }
