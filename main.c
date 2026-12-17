@@ -300,6 +300,49 @@ static void update_USART_data(prog_state_t *ps) {
     }
 }
 
+void Update_Indicators(void) {
+    if (sys_mode == MODE_TRIPPED) {
+        PORT_SEC_REGS->GROUP[1].PORT_OUTCLR = DRV_EN_PIN;
+        Set_Rgb(false, false, false);
+        return;
+    }
+
+    if (active_dir != DIR_OFF) {
+        // Motor enabled (DRV.EN = 1) in Local or Remote
+        PORT_SEC_REGS->GROUP[1].PORT_OUTSET = DRV_EN_PIN;
+
+        if (current_rpm >= MIN_SPEED_RPM) {
+            // CCW or CW running: Red, continuous
+            Set_Rgb(true, false, false);
+        } else {
+            // Zero-speed with DRV.EN = 1: 750 ms Red, 250 ms Yellow (Red + Green)
+            uint32_t phase_ms = system_ticks_ms % 1000U;
+            if (phase_ms < 750U) {
+                Set_Rgb(true, false, false); // Red
+            } else {
+                Set_Rgb(true, true, false);  // Yellow (Red + Green)
+            }
+        }
+    } else {
+        // Motor disabled / OFF (DRV.EN = 0)
+        PORT_SEC_REGS->GROUP[1].PORT_OUTCLR = DRV_EN_PIN;
+
+        if (sys_mode == MODE_REMOTE) {
+            if (terminal_active) {
+                // Remote + Present + OFF: Cyan (Green + Blue), continuous
+                Set_Rgb(false, true, true);
+            } else {
+                // Remote + Absent + OFF: Blue, blink at 1 Hz (500 ms ON / 500 ms OFF)
+                bool blue_on = (((system_ticks_ms / 500U) & 1U) == 0U);
+                Set_Rgb(false, false, blue_on);
+            }
+        } else {
+            // Local + OFF: Green, continuous
+            Set_Rgb(false, true, false);
+        }
+    }
+}
+
 static void i2c_init_delay(void) {
     for (volatile uint32_t d = 0; d < 25000U; d++) {
         asm("nop");

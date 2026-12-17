@@ -38,9 +38,14 @@
 #define DIR_LEVEL_CW          1           // DRV.DIR level for CW, flip if the shaft turns the wrong way
 #define BOOT_LOCAL_IF_OK      1           // 1 = A1.1, boot into Local if nTRIP is clear. 0 = always boot Tripped
 
+#define NTRIP_TC1_CLK_HZ        3000000UL
+#define NTRIP_TARGET_FREQ_HZ    3740UL      
+#define NTRIP_TOLERANCE_PCT     5UL
 #define NTRIP_EDGE_TIMEOUT_MS   20U
-#define NTRIP_MIN_PERIOD_TICKS  762U
-#define NTRIP_MAX_PERIOD_TICKS  844U
+#define NTRIP_NOMINAL_TICKS     (NTRIP_TC1_CLK_HZ / NTRIP_TARGET_FREQ_HZ)
+#define NTRIP_MIN_PERIOD_TICKS  ((NTRIP_NOMINAL_TICKS * (100UL - NTRIP_TOLERANCE_PCT)) / 100UL)
+#define NTRIP_MAX_PERIOD_TICKS  ((NTRIP_NOMINAL_TICKS * (100UL + NTRIP_TOLERANCE_PCT)) / 100UL)
+#define NTRIP_TARGET_DUTY_X100  6700UL
 #define NTRIP_MIN_DUTY_X100     6200U
 #define NTRIP_MAX_DUTY_X100     7200U
 
@@ -591,15 +596,7 @@ void Process_Speed_Ramp(uint32_t now_ms) { // B2 / B4
 }
 
 // B1.1: ON (also while decelerating) = EN high + red, OFF = EN low + green
-void Update_Indicators(void) {
-    if (active_dir != DIR_OFF) {
-        PORT_SEC_REGS->GROUP[1].PORT_OUTSET = DRV_EN_PIN;
-        Set_Rgb(true, false, false);
-    } else {
-        PORT_SEC_REGS->GROUP[1].PORT_OUTCLR = DRV_EN_PIN;
-        Set_Rgb(false, true, false);
-    }
-}
+
 
 #endif
 
